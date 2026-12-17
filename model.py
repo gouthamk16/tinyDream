@@ -41,3 +41,26 @@ class EEGEncoder(nn.Module):
         mid = self.early(h[..., :self.n_early].mean(-1)) if self.early else None
         fut = [f(q[:, i + 1]) for i, f in enumerate(self.future)]
         return self.head(q[:, 0]), mid, fut
+
+
+class EEGTransformer(nn.Module):
+    """Large encoder: each channel's time series is one token, pre-norm transformer across the 32 tokens.
+
+    Tokens are channels so the model can be trained with shuffled channel order; the learned channel
+    embedding is then the only place channel identity could live.
+    """
+
+    def __init__(self, ch=32, t=62, dim=512, depth=8, heads=8, out=768, drop=0.3, clip=15.0):
+        super().__init__()
+        self.clip = clip
+        self.embed = nn.Linear(t, dim)
+        self.ch_emb = nn.Parameter(torch.zeros(1, ch, dim))
+        layer = nn.TransformerEncoderLayer(dim, heads, 4 * dim, drop, activation="gelu", batch_first=True, norm_first=True)
+        self.blocks = nn.TransformerEncoder(layer, depth, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(dim)
+        self.head = mlp(dim, out, drop)
+        self.logit_scale = nn.Parameter(torch.tensor(2.659))
+
+    def forward(self, x):
+        h = self.embed(x.clamp(-self.clip, self.clip)) + self.ch_emb
+        return self.head(self.norm(self.blocks(h)).mean(1)), None, []

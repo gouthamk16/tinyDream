@@ -6,7 +6,7 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from model import EEGEncoder
+from model import EEGEncoder, EEGTransformer
 
 ROOT = Path("data")
 DEV = "cuda"
@@ -102,13 +102,20 @@ def main():
     p.add_argument("--wd", type=float, default=1.0)
     p.add_argument("--drop", type=float, default=0.5)
     p.add_argument("--dim", type=int, default=128)
+    p.add_argument("--arch", choices=["tiny", "big"], default="tiny")
+    p.add_argument("--win", type=int, default=1000, help="keep the first N ms of each epoch")
+    p.add_argument("--single", action="store_true", help="train on one random single trial per image, no mixing")
+    p.add_argument("--shuffle_ch", action="store_true", help="randomly permute channel order per training sample")
     p.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
     torch.manual_seed(a.seed)
 
     feats = {k: v.to(DEV) for k, v in clip_feats().items()}
     data = load(a.sub, a.future)
+    t = a.win // 4  # 250 Hz
+    data["test"] = (data["test"][0][..., :t], *data["test"][1:])
     x, img, nxt = data["train"]
+    x = x[..., :t]
 
     # hold out 1000 train images (5 x 200-way) to tune without peeking at test
     ids = img.unique()
@@ -126,7 +133,10 @@ def main():
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)
     reps[inv[order], pos] = order
 
-    model = EEGEncoder(dim=a.dim, early=a.early, future=a.future, drop=a.drop).to(DEV)
+    if a.arch == "big":
+        model = EEGTransformer(t=t, drop=a.drop).to(DEV)
+    else:
+        model = EEGEncoder(t=t, dim=a.dim, early=a.early, future=a.future, drop=a.drop).to(DEV)
     print(f"{a} | params {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M | train images {len(ids)}")
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     n_steps = len(ids) // a.bs
@@ -140,10 +150,13 @@ def main():
             # Future targets get the same mix of each rep's neighbour embeddings.
             r = reps[b]
             w = torch.rand(r.shape, device=DEV) * (r >= 0)
-            w = w / w.sum(1, keepdim=True)
+            w = (w == w.max(1, keepdim=True).values).float() if a.single else w / w.sum(1, keepdim=True)
             r = r.clamp(min=0)
+            xb = torch.einsum("bk,bkct->bct", w, x[r])
+            if a.shuffle_ch:
+                xb = xb.gather(1, torch.rand(xb.shape[:2], device=DEV).argsort(1)[..., None].expand_as(xb))
             with torch.autocast("cuda", torch.bfloat16):
-                z, mid, fut = model(torch.einsum("bk,bkct->bct", w, x[r]))
+                z, mid, fut = model(xb)
             scale = model.logit_scale.clamp(max=4.6).exp()
             loss = align(z.float(), feats["final"][ids[b]], scale)
             if mid is not None:
