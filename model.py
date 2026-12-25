@@ -10,15 +10,16 @@ class Retriever(nn.Module):
     The temporal-conv reader and the trainable image projections follow arXiv:2612.16287.
     """
 
-    def __init__(self, target_dims, ch=32, dim=128, bins=16, hidden=512, out=1024, drop=0.0):
+    def __init__(self, target_dims, ch=32, dim=128, bins=16, hidden=512, out=1024, drop=0.0, norm=False, pdrop=0.0):
         super().__init__()
+        bn = (lambda d: nn.BatchNorm1d(d)) if norm else (lambda d: nn.Identity())
         self.reader = nn.Sequential(
-            nn.Conv1d(ch, 256, 1), nn.GELU(), nn.Conv1d(256, dim, 1), nn.GELU(),
-            nn.Conv1d(dim, dim, 5, padding=2), nn.GELU(), nn.Conv1d(dim, dim, 5, padding=2), nn.GELU(),
+            nn.Conv1d(ch, 256, 1), bn(256), nn.GELU(), nn.Conv1d(256, dim, 1), bn(dim), nn.GELU(),
+            nn.Conv1d(dim, dim, 5, padding=2), bn(dim), nn.GELU(), nn.Conv1d(dim, dim, 5, padding=2), bn(dim), nn.GELU(),
             nn.AdaptiveAvgPool1d(bins), nn.Flatten(), nn.Dropout(drop), nn.Linear(dim * bins, hidden),
         )
         self.heads = nn.ModuleList(nn.Linear(hidden, out) for _ in target_dims)
-        self.proj = nn.ModuleList(nn.Linear(d, out) for d in target_dims)
+        self.proj = nn.ModuleList(nn.Sequential(nn.Dropout(pdrop), nn.Linear(d, out)) for d in target_dims)
 
     def eeg(self, x):
         h = self.reader(x)
