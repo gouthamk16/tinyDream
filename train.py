@@ -1,4 +1,5 @@
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +9,7 @@ import torch.nn.functional as F
 
 from model import EEGEncoder, EEGTransformer
 
-ROOT = Path("data")
+ROOT = Path(os.environ.get("EEG_ROOT", "data"))
 DEV = "cuda"
 
 
@@ -139,6 +140,7 @@ def main():
         model = EEGEncoder(t=t, dim=a.dim, early=a.early, future=a.future, drop=a.drop).to(DEV)
     print(f"{a} | params {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M | train images {len(ids)}")
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
+    scaler = torch.amp.GradScaler()
     n_steps = len(ids) // a.bs
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.epochs * n_steps, pct_start=0.1)
 
@@ -155,7 +157,7 @@ def main():
             xb = torch.einsum("bk,bkct->bct", w, x[r])
             if a.shuffle_ch:
                 xb = xb.gather(1, torch.rand(xb.shape[:2], device=DEV).argsort(1)[..., None].expand_as(xb))
-            with torch.autocast("cuda", torch.bfloat16):
+            with torch.autocast("cuda", torch.float16):  # fp16, not bf16: Kaggle T4/P100 lack bf16
                 z, mid, fut = model(xb)
             scale = model.logit_scale.clamp(max=4.6).exp()
             loss = align(z.float(), feats["final"][ids[b]], scale)
@@ -168,8 +170,9 @@ def main():
                 ok = wk.sum(1) > 0
                 loss = loss + a.w_aux / len(fut) * nce(zf[ok].float(), F.normalize(t[ok], dim=-1), scale)
             opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
             sched.step()
             tot += loss.item()
         if ep % 5 == 4 or ep == a.epochs - 1:
