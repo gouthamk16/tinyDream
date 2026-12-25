@@ -71,26 +71,12 @@ def parse():
     p.add_argument("--tau", type=float, default=0.07)
     p.add_argument("--drop", type=float, default=0.5)
     p.add_argument("--dim", type=int, default=128)
-    p.add_argument("--bins", type=int, default=16)
-    p.add_argument("--kern", type=int, default=5)
-    p.add_argument("--ema", type=float, default=0.0, help="score a running average of the weights")
-    p.add_argument("--snorm", action="store_true", help="z-score channels within each recording session")
     p.add_argument("--clip", type=float, default=0.0, help="clip single trials at this many sd before averaging")
+    p.add_argument("--towers", type=int, default=1, help="independent readers, shared round-robin by the targets")
+    p.add_argument("--sep", action="store_true", help="one contrastive loss per target instead of one on their mean cosine")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
-
-
-def clean(a, x, split):
-    """Per-session scaling and outlier clipping of single trials, using no labels."""
-    m = pd.read_parquet(ROOT / "preprocessed_eeg" / a.sub / "experiment_metadata_categories.parquet")
-    ses = torch.tensor(m[(m.partition == f"stim_{split}") & ~m.dropped].session.to_numpy(), device=DEV)
-    for s in ses.unique() if a.snorm else [None]:
-        k = slice(None) if s is None else (ses == s).nonzero()[:, 0]
-        v = x[k]
-        v = (v - v.mean((0, 2), keepdim=True)) / v.std((0, 2), keepdim=True)
-        x[k] = v.clamp(-a.clip, a.clip) if a.clip else v
-    return x
 
 
 def train(a, seed, x, img, feats, ev):
@@ -102,17 +88,15 @@ def train(a, seed, x, img, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], dim=a.dim, bins=a.bins, drop=a.drop, kern=a.kern).to(DEV)
-    avg = torch.optim.swa_utils.AveragedModel(model, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(a.ema)) if a.ema else None
+    model = Retriever([f.shape[1] for f in feats], dim=a.dim, drop=a.drop, towers=a.towers).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
 
     def score():
-        net = avg.module if avg else model
-        net.eval()
+        model.eval()
         with torch.no_grad():
-            sim = net.eeg(ev[0]) @ net.image([f[ev[1]] for f in feats]).T
+            sim = model.eeg(ev[0]) @ model.image([f[ev[1]] for f in feats]).T
         model.train()
         return sim
 
@@ -124,17 +108,17 @@ def train(a, seed, x, img, feats, ev):
         xb = torch.einsum("bk,bkct->bct", w, x[r.clamp(min=0)])
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]] for f in feats])
-        logits = z.float() @ t.float().T / a.tau
+        n = len(feats) if a.sep else 1
+        # chunks have norm 1/sqrt(targets), so scale back to cosines when they are scored alone
+        logits = [n * u @ v.T / a.tau for u, v in zip(z.float().chunk(n, -1), t.float().chunk(n, -1))]
         y = torch.arange(len(b), device=DEV)
-        loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
+        loss = sum(F.cross_entropy(l, y) + F.cross_entropy(l.T, y) for l in logits) / (2 * n)
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         scaler.step(opt)
         scaler.update()
-        if avg:
-            avg.update_parameters(model)
         sched.step()
         if step % (a.steps // 6) == 0 and not a.test:
             print(f"seed {seed} step {step} loss {loss.item():.3f} val {retrieval(score(), ev[2])[1]:.2f}", flush=True)
@@ -146,8 +130,12 @@ def main():
     allf = torch.load(ROOT / "feats.pt")
     feats = [allf[k].float().to(DEV) for k in a.targets]
     data = load(a.sub)
-    if a.snorm or a.clip:
-        data = {s: (clean(a, d[0], s), *d[1:]) for s, d in data.items()}
+    if a.clip:
+        m = data["train"][0]
+        mu, sd = m.mean((0, 2), keepdim=True), m.std((0, 2), keepdim=True)
+        for d in data.values():
+            d[0].copy_(d[0].clamp(mu - a.clip * sd, mu + a.clip * sd))
+        del m
     x, img, cat = data.pop("train")
     if a.test:
         ev = average(*data["test"])
