@@ -70,6 +70,11 @@ def parse():
     p.add_argument("--wd", type=float, default=1e-4)
     p.add_argument("--tau", type=float, default=0.07)
     p.add_argument("--drop", type=float, default=0.0)
+    p.add_argument("--hidden", type=int, default=512)
+    p.add_argument("--linear", action="store_true", help="add a linear path next to the conv reader")
+    p.add_argument("--whiten", action="store_true", help="whiten channels by the trial-to-trial noise covariance")
+    p.add_argument("--cdrop", type=float, default=0.0, help="chance of zeroing each channel of a training sample")
+    p.add_argument("--shift", type=int, default=0, help="max random time shift of a training sample, in samples")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -84,7 +89,7 @@ def train(a, seed, x, img, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], hidden=a.hidden, drop=a.drop, linear=a.linear).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -102,6 +107,10 @@ def train(a, seed, x, img, feats, ev):
         w = (r >= 0).float() * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV))
         w = (w == w.amax(1, keepdim=True)).float() if a.reps == "single" else w / w.sum(1, keepdim=True)
         xb = torch.einsum("bk,bkct->bct", w, x[r.clamp(min=0)])
+        if a.cdrop:
+            xb = xb * (torch.rand(*xb.shape[:2], 1, device=DEV) >= a.cdrop) / (1 - a.cdrop)
+        if a.shift:
+            xb = xb.roll(int(torch.randint(-a.shift, a.shift + 1, ())), -1)
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]] for f in feats])
         logits = z.float() @ t.float().T / a.tau
@@ -135,6 +144,13 @@ def main():
         x, img = x[~held], img[~held]
     mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
     x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1], (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
+    if a.whiten:
+        m = average(x, img, img)[0]
+        n = torch.bincount(img.unique(return_inverse=True)[1]).float()
+        noise = torch.einsum("bct,bdt->cd", x, x) - torch.einsum("b,bct,bdt->cd", n, m, m)
+        val, vec = torch.linalg.eigh((noise / ((len(x) - len(m)) * x.shape[-1])).double())
+        W = (vec @ torch.diag(val.clamp(min=1e-3 * val.max()) ** -0.5) @ vec.T).float()
+        x, ev = torch.cat([W @ c for c in x.split(4096)]), (W @ ev[0], *ev[1:])
 
     sims = [train(a, s, x, img, feats, ev) for s in a.seeds]
     res = np.array([retrieval(s, ev[2]) for s in sims])
