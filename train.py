@@ -81,7 +81,6 @@ def train(a, seed, x, img, feats, ev):
     """ev: (averaged EEG, image index, category) to score. Returns the final query x image similarity."""
     torch.manual_seed(seed)
     ids, inv = img.unique(return_inverse=True)
-    ids = ids[torch.randperm(len(ids), device=DEV)]  # control: every image gets the wrong EEG
     order, cnt = inv.argsort(), torch.bincount(inv)
     pos = torch.arange(len(inv), device=DEV) - (cnt.cumsum(0) - cnt)[inv[order]]
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
