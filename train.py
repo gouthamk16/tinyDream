@@ -60,7 +60,7 @@ def retrieval(sim, cat):
 def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--sub", default="sub-01")
-    p.add_argument("--targets", nargs="+", default=["rn50.l1.g4.blur", "rn50.l2.g4.blur", "rn50.l3.g2.blur", "rn50.l4.g2.blur", "dino.l6", "dino.l9", "vitl.l12"],
+    p.add_argument("--targets", nargs="+", default=["rn50.l1.g4.blur", "rn50.l1.g2.blur", "rn50.l2.g4.blur", "rn50.l2.g2.blur", "rn50.l3.g2.blur", "rn50.l4.g2.blur", "dino.l6", "dino.l9", "vitl.l12"],
                    help="keys of feats*.pt; .gN keeps an N x N grid of positions")
     p.add_argument("--reps", choices=["avg", "mix", "single"], default="avg", help="how an image's repeats form one sample")
     p.add_argument("--t0", type=int, default=0)
@@ -70,7 +70,7 @@ def parse():
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--wd", type=float, default=1e-4)
     p.add_argument("--tau", type=float, default=0.07)
-    p.add_argument("--drop", type=float, default=0.5)
+    p.add_argument("--drop", type=float, default=0.0)
     p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
