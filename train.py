@@ -70,12 +70,6 @@ def parse():
     p.add_argument("--wd", type=float, default=1e-4)
     p.add_argument("--tau", type=float, default=0.07)
     p.add_argument("--drop", type=float, default=0.5)
-    p.add_argument("--dim", type=int, default=128)
-    p.add_argument("--bins", type=int, default=16)
-    p.add_argument("--norm", action="store_true", help="batch norm in the reader")
-    p.add_argument("--pdrop", type=float, default=0.0, help="dropout on image features")
-    p.add_argument("--zfeat", action="store_true", help="z-score image features over the training images")
-    p.add_argument("--mixup", type=float, default=0.0, help="beta parameter for blending pairs of images on both sides")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -90,7 +84,7 @@ def train(a, seed, x, img, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], dim=a.dim, bins=a.bins, drop=a.drop, norm=a.norm, pdrop=a.pdrop).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -108,15 +102,8 @@ def train(a, seed, x, img, feats, ev):
         w = (r >= 0).float() * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV))
         w = (w == w.amax(1, keepdim=True)).float() if a.reps == "single" else w / w.sum(1, keepdim=True)
         xb = torch.einsum("bk,bkct->bct", w, x[r.clamp(min=0)])
-        fb = [f[ids[b]] for f in feats]
-        if a.mixup:
-            lam = torch.distributions.Beta(a.mixup, a.mixup).sample((len(b),)).to(DEV)
-            lam = torch.maximum(lam, 1 - lam)
-            j = torch.randperm(len(b), device=DEV)
-            xb = lam[:, None, None] * xb + (1 - lam[:, None, None]) * xb[j]
-            fb = [lam[:, None] * f + (1 - lam[:, None]) * f[j] for f in fb]
         with torch.autocast("cuda", torch.float16):
-            z, t = model.eeg(xb), model.image(fb)
+            z, t = model.eeg(xb), model.image([f[ids[b]] for f in feats])
         logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
         loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
@@ -146,9 +133,6 @@ def main():
         held = torch.isin(cat, torch.tensor(np.random.default_rng(0).choice(cat.unique().cpu().numpy(), 200, replace=False), device=DEV))
         ev = average(x[held], img[held], cat[held])
         x, img = x[~held], img[~held]
-    if a.zfeat:
-        tr = img.unique()
-        feats = [(f - f[tr].mean(0)) / f[tr].std(0).clamp(min=1e-6) for f in feats]
     mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
     x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1], (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
 
