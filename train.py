@@ -60,7 +60,7 @@ def retrieval(sim, cat):
 def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--sub", default="sub-01")
-    p.add_argument("--targets", nargs="+", default=[f"rn50.l{i}.blur" for i in range(1, 5)], help="keys of feats.pt")
+    p.add_argument("--targets", nargs="+", default=[*(f"rn50.l{i}.blur" for i in range(1, 5)), "dino.l6", "dino.l9", "vitl.l12"], help="keys of feats.pt")
     p.add_argument("--reps", choices=["avg", "mix", "single"], default="avg", help="how an image's repeats form one sample")
     p.add_argument("--t0", type=int, default=0)
     p.add_argument("--t1", type=int, default=125, help="window in samples of 4 ms")
@@ -70,10 +70,7 @@ def parse():
     p.add_argument("--wd", type=float, default=1e-4)
     p.add_argument("--tau", type=float, default=0.07)
     p.add_argument("--drop", type=float, default=0.5)
-    p.add_argument("--dim", type=int, default=128)
-    p.add_argument("--clip", type=float, default=0.0, help="clip single trials at this many sd before averaging")
-    p.add_argument("--towers", type=int, default=1, help="independent readers, shared round-robin by the targets")
-    p.add_argument("--sep", action="store_true", help="one contrastive loss per target instead of one on their mean cosine")
+    p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -88,7 +85,7 @@ def train(a, seed, x, img, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], dim=a.dim, drop=a.drop, towers=a.towers).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -108,11 +105,9 @@ def train(a, seed, x, img, feats, ev):
         xb = torch.einsum("bk,bkct->bct", w, x[r.clamp(min=0)])
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]] for f in feats])
-        n = len(feats) if a.sep else 1
-        # chunks have norm 1/sqrt(targets), so scale back to cosines when they are scored alone
-        logits = [n * u @ v.T / a.tau for u, v in zip(z.float().chunk(n, -1), t.float().chunk(n, -1))]
+        logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
-        loss = sum(F.cross_entropy(l, y) + F.cross_entropy(l.T, y) for l in logits) / (2 * n)
+        loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -130,12 +125,9 @@ def main():
     allf = torch.load(ROOT / "feats.pt")
     feats = [allf[k].float().to(DEV) for k in a.targets]
     data = load(a.sub)
-    if a.clip:
-        m = data["train"][0]
-        mu, sd = m.mean((0, 2), keepdim=True), m.std((0, 2), keepdim=True)
-        for d in data.values():
-            d[0].copy_(d[0].clamp(mu - a.clip * sd, mu + a.clip * sd))
-        del m
+    mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
+    for d in data.values():
+        d[0].clamp_(mu - a.clip * sd, mu + a.clip * sd)
     x, img, cat = data.pop("train")
     if a.test:
         ev = average(*data["test"])
