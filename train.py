@@ -61,7 +61,7 @@ def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--sub", default="sub-01")
     p.add_argument("--targets", nargs="+", default=[*(f"rn50.l{i}.blur" for i in range(1, 5)), "dino.l6", "dino.l9", "vitl.l12"], help="keys of feats.pt")
-    p.add_argument("--reps", choices=["avg", "mix", "single", "subset"], default="avg", help="how an image's repeats form one sample")
+    p.add_argument("--reps", choices=["avg", "mix", "single"], default="avg", help="how an image's repeats form one sample")
     p.add_argument("--t0", type=int, default=0)
     p.add_argument("--t1", type=int, default=125, help="window in samples of 4 ms")
     p.add_argument("--steps", type=int, default=1000)
@@ -71,9 +71,6 @@ def parse():
     p.add_argument("--tau", type=float, default=0.07)
     p.add_argument("--drop", type=float, default=0.5)
     p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
-    p.add_argument("--attn", type=int, default=0, help="transformer layers over the time bins")
-    p.add_argument("--tmask", type=int, default=0, help="blank a random stretch of this many samples")
-    p.add_argument("--smooth", type=float, default=0.0, help="label smoothing")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -88,7 +85,7 @@ def train(a, seed, x, img, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, attn=a.attn).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -104,19 +101,13 @@ def train(a, seed, x, img, feats, ev):
         b = torch.randperm(len(ids), device=DEV)[:a.bs]
         r = reps[b]
         w = (r >= 0).float() * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV))
-        if a.reps == "subset":
-            w = (w > 0.5) + (w == w.amax(1, keepdim=True)) > 0  # each repeat kept half the time, never none
         w = (w == w.amax(1, keepdim=True)).float() if a.reps == "single" else w / w.sum(1, keepdim=True)
         xb = torch.einsum("bk,bkct->bct", w, x[r.clamp(min=0)])
-        if a.tmask:
-            t0 = torch.randint(0, xb.shape[-1] - a.tmask, (len(b), 1), device=DEV)
-            pos_t = torch.arange(xb.shape[-1], device=DEV)[None]
-            xb = xb * ~((pos_t >= t0) & (pos_t < t0 + a.tmask))[:, None]
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]] for f in feats])
         logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
-        loss = (F.cross_entropy(logits, y, label_smoothing=a.smooth) + F.cross_entropy(logits.T, y, label_smoothing=a.smooth)) / 2
+        loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -131,7 +122,7 @@ def train(a, seed, x, img, feats, ev):
 
 def main():
     a, t0 = parse(), time.time()
-    allf = torch.load(ROOT / "feats.pt")
+    allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
     feats = [allf[k].float().to(DEV) for k in a.targets]
     data = load(a.sub)
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
