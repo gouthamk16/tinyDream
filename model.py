@@ -1,66 +1,32 @@
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
-def mlp(dim, out, drop=0.25):
-    return nn.Sequential(nn.Linear(dim, 512), nn.GELU(), nn.Dropout(drop), nn.Linear(512, out))
+class Retriever(nn.Module):
+    """EEG and image embeddings in a shared space, one per image target (CLIP layer).
 
-
-class EEGEncoder(nn.Module):
-    """EEGNet-style temporal/spatial conv -> 16 ms tokens -> attention-pooled CLIP heads.
-
-    early:  extra head on the 0-200 ms tokens predicting an intermediate CLIP layer.
-    future: number of training-only heads predicting the CLIP embedding of the next images
-            in the RSVP stream (+200, +400, ... ms). Inference only uses the main output.
+    Both sides return (B, targets * out) scaled so that a dot product is the mean cosine over targets.
+    The temporal-conv reader and the trainable image projections follow arXiv:2612.16287.
     """
 
-    def __init__(self, ch=32, t=250, dim=128, out=768, mid=1024, early=False, future=0, clip=15.0, drop=0.25):
+    def __init__(self, target_dims, ch=32, dim=128, bins=16, hidden=512, out=1024, drop=0.0):
         super().__init__()
-        self.clip = clip
-        self.stem = nn.Sequential(
-            nn.Conv2d(1, 32, (1, 25), padding=(0, 12), bias=False), nn.BatchNorm2d(32),
-            nn.Conv2d(32, 64, (ch, 1), groups=32, bias=False), nn.BatchNorm2d(64), nn.ELU(),
+        self.reader = nn.Sequential(
+            nn.Conv1d(ch, 256, 1), nn.GELU(), nn.Conv1d(256, dim, 1), nn.GELU(),
+            nn.Conv1d(dim, dim, 5, padding=2), nn.GELU(), nn.Conv1d(dim, dim, 5, padding=2), nn.GELU(),
+            nn.AdaptiveAvgPool1d(bins), nn.Flatten(), nn.Dropout(drop), nn.Linear(dim * bins, hidden),
         )
-        self.body = nn.Sequential(
-            nn.Conv1d(64, dim, 9, padding=4, bias=False), nn.BatchNorm1d(dim), nn.ELU(), nn.AvgPool1d(2), nn.Dropout(drop),
-            nn.Conv1d(dim, dim, 9, padding=4, bias=False), nn.BatchNorm1d(dim), nn.ELU(), nn.AvgPool1d(2), nn.Dropout(drop),
-        )
-        self.pos = nn.Parameter(torch.zeros(1, dim, t // 4))
-        self.attn = nn.Linear(dim, 1 + future)  # one pooling query per target image
-        self.head = mlp(dim, out, drop)
-        self.future = nn.ModuleList(nn.Linear(dim, out) for _ in range(future))
-        self.n_early = 200 // 16 if early else 0  # 250 Hz pooled 4x -> 16 ms per token
-        self.early = mlp(dim, mid, drop) if early else None
-        self.logit_scale = nn.Parameter(torch.tensor(2.659))  # log(1 / 0.07), as in CLIP
+        self.heads = nn.ModuleList(nn.Linear(hidden, out) for _ in target_dims)
+        self.proj = nn.ModuleList(nn.Linear(d, out) for d in target_dims)
 
-    def forward(self, x):
-        x = x.clamp(-self.clip, self.clip).unsqueeze(1)
-        h = self.body(self.stem(x).squeeze(2)) + self.pos  # (B, dim, T)
-        w = self.attn(h.transpose(1, 2)).softmax(1)  # (B, T, Q)
-        q = torch.einsum("bct,btq->bqc", h, w)
-        mid = self.early(h[..., :self.n_early].mean(-1)) if self.early else None
-        fut = [f(q[:, i + 1]) for i, f in enumerate(self.future)]
-        return self.head(q[:, 0]), mid, fut
+    def eeg(self, x):
+        h = self.reader(x)
+        return self.join([f(h) for f in self.heads])
 
+    def image(self, feats):
+        return self.join([p(f) for p, f in zip(self.proj, feats)])
 
-class EEGTransformer(nn.Module):
-    """Large encoder: each channel's time series is one token, pre-norm transformer across the 32 tokens.
-
-    Tokens are channels so the model can be trained with shuffled channel order; the learned channel
-    embedding is then the only place channel identity could live.
-    """
-
-    def __init__(self, ch=32, t=62, dim=512, depth=8, heads=8, out=768, drop=0.3, clip=15.0):
-        super().__init__()
-        self.clip = clip
-        self.embed = nn.Linear(t, dim)
-        self.ch_emb = nn.Parameter(torch.zeros(1, ch, dim))
-        layer = nn.TransformerEncoderLayer(dim, heads, 4 * dim, drop, activation="gelu", batch_first=True, norm_first=True)
-        self.blocks = nn.TransformerEncoder(layer, depth, enable_nested_tensor=False)
-        self.norm = nn.LayerNorm(dim)
-        self.head = mlp(dim, out, drop)
-        self.logit_scale = nn.Parameter(torch.tensor(2.659))
-
-    def forward(self, x):
-        h = self.embed(x.clamp(-self.clip, self.clip)) + self.ch_emb
-        return self.head(self.norm(self.blocks(h)).mean(1)), None, []
+    @staticmethod
+    def join(zs):
+        return torch.cat([F.normalize(z, dim=-1) for z in zs], -1) / len(zs) ** 0.5
