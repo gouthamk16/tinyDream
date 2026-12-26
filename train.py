@@ -74,6 +74,7 @@ def parse():
     p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
     p.add_argument("--out", type=int, default=1024)
     p.add_argument("--depth", type=int, default=2)
+    p.add_argument("--kern", type=int, default=5)
     p.add_argument("--soft", type=float, default=0.0, help="share of the label spread over images with similar embeddings")
     p.add_argument("--iv", type=float, default=0.0, help="weight trials by variance ** -iv when averaging")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
@@ -90,7 +91,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, out=a.out, depth=a.depth).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, out=a.out, depth=a.depth, kern=a.kern).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -135,7 +136,7 @@ def main():
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
     for d in data.values():
         d[0].clamp_(mu - a.clip * sd, mu + a.clip * sd)
-    tw = {k: ((d[0] - mu) / sd).var((1, 2)) ** -a.iv for k, d in data.items()}
+    tw = {k: torch.cat([((c - mu) / sd).var((1, 2)) for c in d[0].split(4096)]) ** -a.iv for k, d in data.items()}
     x, img, cat = data.pop("train")
     if a.test:
         ev = average(*data["test"], tw["test"])
