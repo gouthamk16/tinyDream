@@ -33,9 +33,9 @@ def load(sub):
 def average(x, img, cat, w):
     """Weighted mean over all repetitions of each image -> (x, img, cat), one row per image."""
     ids, inv = img.unique(return_inverse=True)
-    n = torch.bincount(inv, w)
-    s = torch.zeros(len(ids), *x.shape[1:], device=DEV).index_add_(0, inv, x * w[:, None, None])
-    return s / n[:, None, None].float(), ids, torch.zeros_like(ids).scatter_(0, inv, cat)
+    n = torch.zeros(len(ids), *w.shape[1:], device=DEV).index_add_(0, inv, w)
+    s = torch.zeros(len(ids), *x.shape[1:], device=DEV).index_add_(0, inv, x * w)
+    return s / n, ids, torch.zeros_like(ids).scatter_(0, inv, cat)
 
 
 def retrieval(sim, cat):
@@ -73,6 +73,9 @@ def parse():
     p.add_argument("--drop", type=float, default=0.0)
     p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
     p.add_argument("--iv", type=float, default=0.5, help="weight trials by variance ** -iv when averaging")
+    p.add_argument("--ivdim", choices=["trial", "chan"], default="trial")
+    p.add_argument("--res", type=int, default=0, help="residual blocks in place of the two plain convs")
+    p.add_argument("--kern", type=int, default=11)
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -87,7 +90,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, res=a.res, kern=a.kern).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -102,9 +105,9 @@ def train(a, seed, x, img, tw, feats, ev):
     for step in range(1, a.steps + 1):
         b = torch.randperm(len(ids), device=DEV)[:a.bs]
         r = reps[b]
-        w = (r >= 0).float() * tw[r.clamp(min=0)] * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV))
+        w = ((r >= 0).float() * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV)))[..., None] * tw[r.clamp(min=0), :, 0]
         w = (w == w.amax(1, keepdim=True)).float() if a.reps == "single" else w / w.sum(1, keepdim=True)
-        xb = torch.einsum("bk,bkct->bct", w, x[r.clamp(min=0)])
+        xb = torch.einsum("bkc,bkct->bct", w, x[r.clamp(min=0)])
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
@@ -130,7 +133,7 @@ def main():
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
     for d in data.values():
         d[0].clamp_(mu - a.clip * sd, mu + a.clip * sd)
-    tw = {k: torch.cat([((c - mu) / sd).var((1, 2)) for c in d[0].split(4096)]) ** -a.iv for k, d in data.items()}
+    tw = {k: torch.cat([((c - mu) / sd).var((1, 2) if a.ivdim == "trial" else 2, keepdim=True) for c in d[0].split(4096)]) ** -a.iv for k, d in data.items()}
     x, img, cat = data.pop("train")
     if a.test:
         ev = average(*data["test"], tw["test"])
