@@ -64,19 +64,15 @@ def parse():
                    help="keys of feats*.pt; .gN keeps an N x N grid of positions")
     p.add_argument("--reps", choices=["avg", "mix", "single"], default="avg", help="how an image's repeats form one sample")
     p.add_argument("--t0", type=int, default=0)
-    p.add_argument("--t1", type=int, default=150, help="window in samples of 4 ms")
+    p.add_argument("--t1", type=int, default=175, help="window in samples of 4 ms")
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--bs", type=int, default=1024)
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--wd", type=float, default=1e-4)
-    p.add_argument("--tau", type=float, default=0.07)
+    p.add_argument("--wd", type=float, default=1.0)
+    p.add_argument("--tau", type=float, default=0.1)
     p.add_argument("--drop", type=float, default=0.0)
     p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
-    p.add_argument("--out", type=int, default=1024)
-    p.add_argument("--depth", type=int, default=2)
-    p.add_argument("--kern", type=int, default=5)
-    p.add_argument("--soft", type=float, default=0.0, help="share of the label spread over images with similar embeddings")
-    p.add_argument("--iv", type=float, default=0.0, help="weight trials by variance ** -iv when averaging")
+    p.add_argument("--iv", type=float, default=0.5, help="weight trials by variance ** -iv when averaging")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -91,7 +87,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, out=a.out, depth=a.depth, kern=a.kern).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -112,9 +108,7 @@ def train(a, seed, x, img, tw, feats, ev):
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
-        y = torch.eye(len(b), device=DEV)
-        if a.soft:
-            y = (1 - a.soft) * y + a.soft * (t.detach().float() @ t.detach().float().T / a.tau).softmax(1)
+        y = torch.arange(len(b), device=DEV)
         loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
