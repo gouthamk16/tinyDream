@@ -30,12 +30,12 @@ def load(sub):
     return out
 
 
-def average(x, img, cat):
-    """Mean over all repetitions of each image -> (x, img, cat), one row per image."""
+def average(x, img, cat, w):
+    """Weighted mean over all repetitions of each image -> (x, img, cat), one row per image."""
     ids, inv = img.unique(return_inverse=True)
-    n = torch.bincount(inv)
-    s = torch.zeros(len(ids), *x.shape[1:], device=DEV).index_add_(0, inv, x)
-    return s / n[:, None, None], ids, torch.zeros_like(ids).scatter_(0, inv, cat)
+    n = torch.bincount(inv, w)
+    s = torch.zeros(len(ids), *x.shape[1:], device=DEV).index_add_(0, inv, x * w[:, None, None])
+    return s / n[:, None, None].float(), ids, torch.zeros_like(ids).scatter_(0, inv, cat)
 
 
 def retrieval(sim, cat):
@@ -72,12 +72,16 @@ def parse():
     p.add_argument("--tau", type=float, default=0.07)
     p.add_argument("--drop", type=float, default=0.0)
     p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
+    p.add_argument("--out", type=int, default=1024)
+    p.add_argument("--depth", type=int, default=2)
+    p.add_argument("--soft", type=float, default=0.0, help="share of the label spread over images with similar embeddings")
+    p.add_argument("--iv", type=float, default=0.0, help="weight trials by variance ** -iv when averaging")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
 
 
-def train(a, seed, x, img, feats, ev):
+def train(a, seed, x, img, tw, feats, ev):
     """ev: (averaged EEG, image index, category) to score. Returns the final query x image similarity."""
     torch.manual_seed(seed)
     ids, inv = img.unique(return_inverse=True)
@@ -86,7 +90,7 @@ def train(a, seed, x, img, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, out=a.out, depth=a.depth).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -101,13 +105,15 @@ def train(a, seed, x, img, feats, ev):
     for step in range(1, a.steps + 1):
         b = torch.randperm(len(ids), device=DEV)[:a.bs]
         r = reps[b]
-        w = (r >= 0).float() * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV))
+        w = (r >= 0).float() * tw[r.clamp(min=0)] * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV))
         w = (w == w.amax(1, keepdim=True)).float() if a.reps == "single" else w / w.sum(1, keepdim=True)
         xb = torch.einsum("bk,bkct->bct", w, x[r.clamp(min=0)])
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
-        y = torch.arange(len(b), device=DEV)
+        y = torch.eye(len(b), device=DEV)
+        if a.soft:
+            y = (1 - a.soft) * y + a.soft * (t.detach().float() @ t.detach().float().T / a.tau).softmax(1)
         loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
@@ -129,19 +135,20 @@ def main():
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
     for d in data.values():
         d[0].clamp_(mu - a.clip * sd, mu + a.clip * sd)
+    tw = {k: ((d[0] - mu) / sd).var((1, 2)) ** -a.iv for k, d in data.items()}
     x, img, cat = data.pop("train")
     if a.test:
-        ev = average(*data["test"])
+        ev = average(*data["test"], tw["test"])
     else:
         del data["test"]
         # zero-shot validation: 200 whole categories (10 images each), same split for every seed and experiment
         held = torch.isin(cat, torch.tensor(np.random.default_rng(0).choice(cat.unique().cpu().numpy(), 200, replace=False), device=DEV))
-        ev = average(x[held], img[held], cat[held])
-        x, img = x[~held], img[~held]
+        ev = average(x[held], img[held], cat[held], tw["train"][held])
+        x, img, tw["train"] = x[~held], img[~held], tw["train"][~held]
     mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
     x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1], (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
 
-    sims = [train(a, s, x, img, feats, ev) for s in a.seeds]
+    sims = [train(a, s, x, img, tw["train"], feats, ev) for s in a.seeds]
     res = np.array([retrieval(s, ev[2]) for s in sims])
     ens = retrieval(sum(sims), ev[2])
     print(f"FINAL {'TEST' if a.test else 'val'} top1 {res[:, 0].mean():.2f} top5 {res[:, 1].mean():.2f} "
