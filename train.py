@@ -64,7 +64,7 @@ def parse():
                    help="keys of feats*.pt; .gN keeps an N x N grid of positions")
     p.add_argument("--reps", choices=["avg", "mix", "single"], default="avg", help="how an image's repeats form one sample")
     p.add_argument("--t0", type=int, default=0)
-    p.add_argument("--t1", type=int, default=125, help="window in samples of 4 ms")
+    p.add_argument("--t1", type=int, default=150, help="window in samples of 4 ms")
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--bs", type=int, default=1024)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -94,7 +94,7 @@ def train(a, seed, x, img, feats, ev):
     def score():
         model.eval()
         with torch.no_grad():
-            sim = model.eeg(ev[0]) @ model.image([f[ev[1]] for f in feats]).T
+            sim = model.eeg(ev[0]) @ model.image([f[ev[1]].float() for f in feats]).T
         model.train()
         return sim
 
@@ -105,7 +105,7 @@ def train(a, seed, x, img, feats, ev):
         w = (w == w.amax(1, keepdim=True)).float() if a.reps == "single" else w / w.sum(1, keepdim=True)
         xb = torch.einsum("bk,bkct->bct", w, x[r.clamp(min=0)])
         with torch.autocast("cuda", torch.float16):
-            z, t = model.eeg(xb), model.image([f[ids[b]] for f in feats])
+            z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
         loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
@@ -124,7 +124,7 @@ def train(a, seed, x, img, feats, ev):
 def main():
     a, t0 = parse(), time.time()
     allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
-    feats = [allf[k].float().to(DEV) for k in a.targets]
+    feats = [allf[k].to(DEV) for k in a.targets]
     data = load(a.sub)
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
     for d in data.values():
