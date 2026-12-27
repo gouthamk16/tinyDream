@@ -73,10 +73,10 @@ def parse():
     p.add_argument("--tau", type=float, default=0.1)
     p.add_argument("--drop", type=float, default=0.0)
     p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
-    p.add_argument("--iv", type=float, default=0.5, help="weight trials by power ** -iv when averaging")
-    p.add_argument("--ivdim", choices=["trial", "chan"], default="trial")
+    p.add_argument("--iv", type=float, default=0.25, help="weight trials by power ** -iv when averaging")
+    p.add_argument("--ivdim", choices=["trial", "chan"], default="chan")
     p.add_argument("--hidden", type=int, default=512)
-    p.add_argument("--noise", type=float, default=0.0, help="scale of added EEG noise, the difference of two trials of one image")
+    p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -131,8 +131,6 @@ def train(a, seed, x, img, tw, feats, ev):
 
 def main():
     a, t0 = parse(), time.time()
-    allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
-    feats = [allf[k].to(DEV) for k in a.targets]
     data = load(a.sub)
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
     for d in data.values():
@@ -150,6 +148,9 @@ def main():
         x, img, tw["train"] = x[~held], img[~held], tw["train"][~held]
     mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
     x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1], (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
+    torch.cuda.empty_cache()  # the setup copies would otherwise crowd out the targets
+    allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
+    feats = [allf[k].to(DEV) for k in a.targets]
 
     sims = [train(a, s, x, img, tw["train"], feats, ev) for s in a.seeds]
     res = np.array([retrieval(s, ev[2]) for s in sims])
