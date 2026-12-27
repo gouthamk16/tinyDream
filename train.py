@@ -108,7 +108,7 @@ def train(a, seed, x, img, tw, feats, ev):
         r = reps[b]
         w = ((r >= 0).float() * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV)))[..., None] * tw[r.clamp(min=0), :, 0]
         w = (w == w.amax(1, keepdim=True)).float() if a.reps == "single" else w / w.sum(1, keepdim=True)
-        xb = torch.einsum("bkc,bkct->bct", w, x[r.clamp(min=0)])
+        xb = torch.einsum("bkc,bkct->bct", w.half(), x[r.clamp(min=0)]).float()
         if a.noise:
             q = reps[torch.randperm(len(ids), device=DEV)[:a.bs], :2]
             xb += a.noise / 2**0.5 * (x[q[:, 0]] - x[q[:, 1].clamp(min=0)]) * (q[:, 1] >= 0)[:, None, None]
@@ -147,7 +147,7 @@ def main():
         ev = average(x[held], img[held], cat[held], tw["train"][held])
         x, img, tw["train"] = x[~held], img[~held], tw["train"][~held]
     mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
-    x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1], (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
+    x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1].half(), (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
     torch.cuda.empty_cache()  # the setup copies would otherwise crowd out the targets
     allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
     feats = [allf[k].to(DEV) for k in a.targets]
