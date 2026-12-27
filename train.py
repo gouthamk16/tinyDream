@@ -75,6 +75,8 @@ def parse():
     p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
     p.add_argument("--iv", type=float, default=0.5, help="weight trials by power ** -iv when averaging")
     p.add_argument("--ivdim", choices=["trial", "chan"], default="trial")
+    p.add_argument("--hidden", type=int, default=512)
+    p.add_argument("--noise", type=float, default=0.0, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -89,7 +91,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -107,6 +109,9 @@ def train(a, seed, x, img, tw, feats, ev):
         w = ((r >= 0).float() * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV)))[..., None] * tw[r.clamp(min=0), :, 0]
         w = (w == w.amax(1, keepdim=True)).float() if a.reps == "single" else w / w.sum(1, keepdim=True)
         xb = torch.einsum("bkc,bkct->bct", w, x[r.clamp(min=0)])
+        if a.noise:
+            q = reps[torch.randperm(len(ids), device=DEV)[:a.bs], :2]
+            xb += a.noise / 2**0.5 * (x[q[:, 0]] - x[q[:, 1].clamp(min=0)]) * (q[:, 1] >= 0)[:, None, None]
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
