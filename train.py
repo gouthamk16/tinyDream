@@ -78,8 +78,7 @@ def parse():
     p.add_argument("--hidden", type=int, default=512)
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
-    p.add_argument("--cut", action="store_true", help="cut the window before cleaning the trials, not after")
-    p.add_argument("--pair", type=float, default=0.0, help="weight of matching the EEG of two disjoint halves of an image's trials")
+    p.add_argument("--white", type=float, default=0.0, help="multiply channels by noise covariance ** -white, 0.5 is full whitening")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -127,15 +126,6 @@ def train(a, seed, x, img, tw, feats, ev):
         logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
         loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
-        if a.pair:
-            half = (torch.rand(r.shape, device=DEV) + (r < 0)).argsort(1).argsort(1)[..., None] % 2
-            zs = []
-            for h in (0, 1):
-                wh = w * (half == h)
-                wh = torch.where(wh.sum(1, keepdim=True) > 0, wh, w)  # images with one trial use it twice
-                with torch.autocast("cuda", torch.float16):
-                    zs.append(model.eeg(merge(r, wh)))
-            loss = loss + a.pair * F.cross_entropy(zs[0].float() @ zs[1].float().T / a.tau, y)
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -151,9 +141,6 @@ def train(a, seed, x, img, tw, feats, ev):
 def main():
     a, t0 = parse(), time.time()
     data = load(a.sub)
-    if a.cut:
-        data = {k: (d[0][..., a.t0:a.t1].clone(), *d[1:]) for k, d in data.items()}
-        a.t0, a.t1 = 0, None
     n = data["train"][0].shape[2]
     q = torch.cos(torch.pi / n * (torch.arange(n, device=DEV) + 0.5)[:, None] * torch.arange(a.drift, device=DEV))
     q /= q.norm(dim=0)
@@ -175,7 +162,17 @@ def main():
         ev = average(x[held], img[held], cat[held], tw["train"][held])
         x, img, tw["train"] = x[~held], img[~held], tw["train"][~held]
     mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
-    x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1].half(), (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
+    x, z = x.sub_(mu).div_(sd)[..., a.t0:a.t1], ((ev[0] - mu) / sd)[..., a.t0:a.t1]
+    if a.white:
+        i = img.argsort()
+        i = torch.stack([i[:-1], i[1:]], 1)[img[i[:-1]] == img[i[1:]]]  # pairs of trials of one image differ only by noise
+        cov = sum(torch.einsum("bct,bdt->cd", e, e) for e in (x[k[:, 0]] - x[k[:, 1]] for k in i.split(4096)))
+        lam, v = torch.linalg.eigh(cov / cov.trace() * len(cov))
+        m = v * (lam + 0.01) ** -a.white @ v.T
+        for c in x.split(4096):
+            c.copy_(m @ c)
+        z = m @ z
+    x, ev = x.half(), (z, *ev[1:])
     torch.cuda.empty_cache()  # the setup copies would otherwise crowd out the targets
     allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
     feats = [allf[k].to(DEV) for k in a.targets]
