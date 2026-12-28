@@ -77,9 +77,9 @@ def parse():
     p.add_argument("--hidden", type=int, default=512)
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
-    p.add_argument("--evoked", choices=["none", "sess", "pos"], default="none", help="subtract the mean response per session, or per session and stream position")
-    p.add_argument("--align", type=float, default=0.0, help="how far to map each session's channel covariance onto the average one")
-    p.add_argument("--gain", type=float, default=0.0, help="sd of random log gains per channel in training")
+    p.add_argument("--evoked", choices=["none", "sess", "pos"], default="pos", help="subtract the mean response per session, or per session and stream position")
+    p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
+    p.add_argument("--tstd", action="store_true", help="standardize every time point separately")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -136,8 +136,6 @@ def train(a, seed, x, img, tw, feats, ev):
         if a.noise:
             q = reps[torch.randperm(len(ids), device=DEV)[:a.bs], :2]
             xb += a.noise / 2**0.5 * (x[q[:, 0]] - x[q[:, 1].clamp(min=0)]) * (q[:, 1] >= 0)[:, None, None]
-        if a.gain:
-            xb *= (a.gain * torch.randn(len(xb), xb.shape[1], 1, device=DEV)).exp()
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
@@ -186,7 +184,8 @@ def main():
         held = torch.isin(cat, torch.tensor(np.random.default_rng(0).choice(cat.unique().cpu().numpy(), 200, replace=False), device=DEV))
         ev = average(x[held], img[held], cat[held], tw["train"][held])
         x, img, tw["train"] = x[~held], img[~held], tw["train"][~held]
-    mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
+    dims = 0 if a.tstd else (0, 2)
+    mu, sd = x.mean(dims, keepdim=True), x.std(dims, keepdim=True)
     x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1].half(), (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
     torch.cuda.empty_cache()  # the setup copies would otherwise crowd out the targets
     allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
