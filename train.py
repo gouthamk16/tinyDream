@@ -77,21 +77,26 @@ def parse():
     p.add_argument("--hidden", type=int, default=512)
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
+    p.add_argument("--mask", action="store_true", help="images of the same category are not negatives")
+    p.add_argument("--center", action="store_true", help="subtract the mean training image from every target")
+    p.add_argument("--ln", action="store_true", help="layer norm before the reader's last layer")
+    p.add_argument("--skip", action="store_true", help="add a linear path from the binned EEG")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
 
 
-def train(a, seed, x, img, tw, feats, ev):
+def train(a, seed, x, img, cat, tw, feats, ev):
     """ev: (averaged EEG, image index, category) to score. Returns the final query x image similarity."""
     torch.manual_seed(seed)
     ids, inv = img.unique(return_inverse=True)
+    cid = torch.zeros_like(ids).scatter_(0, inv, cat)
     order, cnt = inv.argsort(), torch.bincount(inv)
     pos = torch.arange(len(inv), device=DEV) - (cnt.cumsum(0) - cnt)[inv[order]]
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden, ln=a.ln, skip=a.skip).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -120,6 +125,8 @@ def train(a, seed, x, img, tw, feats, ev):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
+        if a.mask:
+            logits = logits.masked_fill((cid[b][:, None] == cid[b]) & (y[:, None] != y), -torch.inf)
         loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
@@ -155,14 +162,16 @@ def main():
         # zero-shot validation: 200 whole categories (10 images each), same split for every seed and experiment
         held = torch.isin(cat, torch.tensor(np.random.default_rng(0).choice(cat.unique().cpu().numpy(), 200, replace=False), device=DEV))
         ev = average(x[held], img[held], cat[held], tw["train"][held])
-        x, img, tw["train"] = x[~held], img[~held], tw["train"][~held]
+        x, img, cat, tw["train"] = x[~held], img[~held], cat[~held], tw["train"][~held]
     mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
     x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1].half(), (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
     torch.cuda.empty_cache()  # the setup copies would otherwise crowd out the targets
     allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
     feats = [allf[k].to(DEV) for k in a.targets]
+    if a.center:
+        feats = [f - f[img.unique()].float().mean(0).to(f.dtype) for f in feats]
 
-    sims = [train(a, s, x, img, tw["train"], feats, ev) for s in a.seeds]
+    sims = [train(a, s, x, img, cat, tw["train"], feats, ev) for s in a.seeds]
     res = np.array([retrieval(s, ev[2]) for s in sims])
     ens = retrieval(sum(sims), ev[2])
     print(f"FINAL {'TEST' if a.test else 'val'} top1 {res[:, 0].mean():.2f} top5 {res[:, 1].mean():.2f} "
