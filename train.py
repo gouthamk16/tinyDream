@@ -63,7 +63,6 @@ def parse():
     p.add_argument("--targets", nargs="+", default=["rn50.l1.g4.blur", "rn50.l1.g2.blur", "rn50.l2.g4.blur", "rn50.l2.g2.blur", "rn50.l3.g2.blur", "rn50.l4.g2.blur",
                             "rn50z.l1.g4.blur", "rn50z.l1.g2.blur", "rn50z.l2.g4.blur", "rn50z.l2.g2.blur", "rn50z.l3.g2.blur", "dino.l6", "dino.l9", "vitl.l12"],
                    help="keys of feats*.pt; .gN keeps an N x N grid of positions")
-    p.add_argument("--reps", choices=["avg", "mix", "single"], default="avg", help="how an image's repeats form one sample")
     p.add_argument("--t0", type=int, default=0)
     p.add_argument("--t1", type=int, default=175, help="window in samples of 4 ms")
     p.add_argument("--steps", type=int, default=1000)
@@ -72,12 +71,10 @@ def parse():
     p.add_argument("--wd", type=float, default=1.0)
     p.add_argument("--tau", type=float, default=0.1)
     p.add_argument("--drop", type=float, default=0.0)
-    p.add_argument("--clip", type=float, default=3.0, help="clip single trials at this many sd before averaging")
-    p.add_argument("--iv", type=float, default=0.25, help="weight trials by power ** -iv when averaging")
+    p.add_argument("--clip", type=float, default=2.0, help="clip single trials at this many sd before averaging")
+    p.add_argument("--iv", type=float, default=0.5, help="weight trials by power ** -iv when averaging")
     p.add_argument("--ivdim", choices=["trial", "chan"], default="chan")
     p.add_argument("--hidden", type=int, default=512)
-    p.add_argument("--dim", type=int, default=128)
-    p.add_argument("--bins", type=int, default=16)
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
@@ -94,7 +91,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden, dim=a.dim, bins=a.bins).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -115,10 +112,7 @@ def train(a, seed, x, img, tw, feats, ev):
     for step in range(1, a.steps + 1):
         b = torch.randperm(len(ids), device=DEV)[:a.bs]
         r = reps[b]
-        w = ((r >= 0).float() * (1 if a.reps == "avg" else torch.rand(r.shape, device=DEV)))[..., None] * tw[r.clamp(min=0), :, 0]
-        if a.reps == "single":
-            w = (w == w.amax(1, keepdim=True)).float()
-        xb = merge(r, w)
+        xb = merge(r, (r >= 0)[..., None] * tw[r.clamp(min=0), :, 0])
         if a.noise:
             q = reps[torch.randperm(len(ids), device=DEV)[:a.bs], :2]
             xb += a.noise / 2**0.5 * (x[q[:, 0]] - x[q[:, 1].clamp(min=0)]) * (q[:, 1] >= 0)[:, None, None]
