@@ -77,6 +77,11 @@ def parse():
     p.add_argument("--ivdim", choices=["trial", "chan"], default="chan")
     p.add_argument("--hidden", type=int, default=512)
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
+    p.add_argument("--demean", action="store_true", help="remove each trial's mean per channel")
+    p.add_argument("--car", action="store_true", help="re-reference to the channel average")
+    p.add_argument("--gate", type=float, default=0.0, help="learn target weights at this multiple of the lr")
+    p.add_argument("--pair", type=float, default=0.0, help="weight of matching the EEG of two disjoint halves of an image's trials")
+    p.add_argument("--iwd", type=float, help="weight decay of the image projections, default --wd")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -91,8 +96,10 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden, gate=a.gate).to(DEV)
+    proj = set(model.proj.parameters())
+    opt = torch.optim.AdamW([{"params": [p for p in model.parameters() if p not in proj]},
+                             {"params": list(proj), "weight_decay": a.wd if a.iwd is None else a.iwd}], lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
 
@@ -117,6 +124,16 @@ def train(a, seed, x, img, tw, feats, ev):
         logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
         loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
+        if a.pair:
+            half = (torch.rand(r.shape, device=DEV) + (r < 0)).argsort(1).argsort(1)[..., None] % 2
+            zs = []
+            for h in (0, 1):
+                wh = w * (half == h)
+                wh = torch.where(wh.sum(1, keepdim=True) > 0, wh, w)  # images with one trial use it twice
+                xh = torch.einsum("bkc,bkct->bct", (wh / wh.sum(1, keepdim=True)).half(), x[r.clamp(min=0)]).float()
+                with torch.autocast("cuda", torch.float16):
+                    zs.append(model.eeg(xh))
+            loss = loss + a.pair * F.cross_entropy(zs[0].float() @ zs[1].float().T / a.tau, y)
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -132,6 +149,12 @@ def train(a, seed, x, img, tw, feats, ev):
 def main():
     a, t0 = parse(), time.time()
     data = load(a.sub)
+    for d in data.values():
+        for c in d[0].split(4096):
+            if a.demean:
+                c -= c.mean(2, keepdim=True)
+            if a.car:
+                c -= c.mean(1, keepdim=True)
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
     for d in data.values():
         d[0].clamp_(mu - a.clip * sd, mu + a.clip * sd)
