@@ -76,9 +76,10 @@ def parse():
     p.add_argument("--iv", type=float, default=0.25, help="weight trials by power ** -iv when averaging")
     p.add_argument("--ivdim", choices=["trial", "chan"], default="chan")
     p.add_argument("--hidden", type=int, default=512)
+    p.add_argument("--dim", type=int, default=128)
+    p.add_argument("--bins", type=int, default=16)
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
-    p.add_argument("--white", type=float, default=0.0, help="multiply channels by noise covariance ** -white, 0.5 is full whitening")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -93,7 +94,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden, dim=a.dim, bins=a.bins).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -162,17 +163,7 @@ def main():
         ev = average(x[held], img[held], cat[held], tw["train"][held])
         x, img, tw["train"] = x[~held], img[~held], tw["train"][~held]
     mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
-    x, z = x.sub_(mu).div_(sd)[..., a.t0:a.t1], ((ev[0] - mu) / sd)[..., a.t0:a.t1]
-    if a.white:
-        i = img.argsort()
-        i = torch.stack([i[:-1], i[1:]], 1)[img[i[:-1]] == img[i[1:]]]  # pairs of trials of one image differ only by noise
-        cov = sum(torch.einsum("bct,bdt->cd", e, e) for e in (x[k[:, 0]] - x[k[:, 1]] for k in i.split(4096)))
-        lam, v = torch.linalg.eigh(cov / cov.trace() * len(cov))
-        m = v * (lam + 0.01) ** -a.white @ v.T
-        for c in x.split(4096):
-            c.copy_(m @ c)
-        z = m @ z
-    x, ev = x.half(), (z, *ev[1:])
+    x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1].half(), (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
     torch.cuda.empty_cache()  # the setup copies would otherwise crowd out the targets
     allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
     feats = [allf[k].to(DEV) for k in a.targets]
