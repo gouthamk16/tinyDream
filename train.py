@@ -80,7 +80,7 @@ def parse():
     p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
     p.add_argument("--ds", type=int, default=1, help="average this many neighbouring samples")
     p.add_argument("--kern", type=int, default=11)
-    p.add_argument("--bins", type=int, default=16)
+    p.add_argument("--readers", type=int, default=1, help="EEG readers trained side by side, averaged at test time")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -112,7 +112,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden, kern=a.kern, bins=a.bins).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden, kern=a.kern, readers=a.readers).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -126,7 +126,7 @@ def train(a, seed, x, img, tw, feats, ev):
     def score():
         model.eval()
         with torch.no_grad():
-            sim = model.eeg(ev[0]) @ model.image([f[ev[1]].float() for f in feats]).T
+            sim = model.eeg(ev[0]).mean(0) @ model.image([f[ev[1]].float() for f in feats]).T
         model.train()
         return sim
 
@@ -139,9 +139,9 @@ def train(a, seed, x, img, tw, feats, ev):
             xb += a.noise / 2**0.5 * (x[q[:, 0]] - x[q[:, 1].clamp(min=0)]) * (q[:, 1] >= 0)[:, None, None]
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
-        logits = z.float() @ t.float().T / a.tau
-        y = torch.arange(len(b), device=DEV)
-        loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
+        logits = z.float() @ t.float().T / a.tau  # (reader, EEG, image)
+        y = torch.arange(len(b), device=DEV).expand(len(logits), -1)
+        loss = (F.cross_entropy(logits.mT, y) + F.cross_entropy(logits, y)) / 2 * len(logits)  # sum over readers, so each learns as if alone
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)

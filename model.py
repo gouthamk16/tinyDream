@@ -10,19 +10,20 @@ class Retriever(nn.Module):
     The temporal-conv reader and the trainable image projections follow arXiv:2612.16287.
     """
 
-    def __init__(self, target_dims, ch=32, dim=128, bins=16, kern=11, hidden=512, out=1024, drop=0.0):
+    def __init__(self, target_dims, ch=32, dim=128, bins=16, kern=11, readers=1, hidden=512, out=1024, drop=0.0):
         super().__init__()
-        self.reader = nn.Sequential(
+        self.readers = nn.ModuleList(nn.Sequential(
             nn.Conv1d(ch, 256, 1), nn.GELU(), nn.Conv1d(256, dim, 1), nn.GELU(),
             nn.Conv1d(dim, dim, kern, padding=kern // 2), nn.GELU(), nn.Conv1d(dim, dim, kern, padding=kern // 2), nn.GELU(),
             nn.AdaptiveAvgPool1d(bins), nn.Flatten(), nn.Dropout(drop), nn.Linear(dim * bins, hidden),
-        )
-        self.heads = nn.ModuleList(nn.Linear(hidden, out) for _ in target_dims)
+        ) for _ in range(readers))
+        self.heads = nn.ModuleList(nn.ModuleList(nn.Linear(hidden, out) for _ in target_dims) for _ in range(readers))
         self.proj = nn.ModuleList(nn.Linear(d, out) for d in target_dims)
 
     def eeg(self, x):
-        h = self.reader(x)
-        return self.join([f(h) for f in self.heads])
+        """(readers, B, targets * out)"""
+        hs = [r(x) for r in self.readers]
+        return torch.stack([self.join([f(h) for f in fs]) for h, fs in zip(hs, self.heads)])
 
     def image(self, feats):
         return self.join([p(f) for p, f in zip(self.proj, feats)])
