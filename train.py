@@ -17,7 +17,7 @@ DEV = "cuda"
 # ---- the ruler: data, split and metric are frozen during autoresearch ----
 
 def load(sub):
-    """{split: (single trials, image index, category, session, position in the stream, stream in the block), one row per trial}"""
+    """{split: (single trials, image index, category, session, position in the image stream), one row per trial}"""
     d = ROOT / "preprocessed_eeg" / sub
     m = pd.read_parquet(d / "experiment_metadata_categories.parquet")
     out = {}
@@ -26,7 +26,7 @@ def load(sub):
         x = torch.from_numpy(np.load(d / f"preprocessed_eeg_{name}_flat_f32.npy")).to(DEV)
         assert len(x) == len(k)
         img = k.image_path.str.rsplit("/", n=1).str[-1].str[:-4].astype(int).to_numpy(dtype=np.int64)
-        out[split] = x, torch.tensor(img, device=DEV), *(torch.tensor(k[c].to_numpy(dtype=np.int64), device=DEV) for c in ("category_num", "session", "sequence_image_id", "sequence_id"))
+        out[split] = x, torch.tensor(img, device=DEV), *(torch.tensor(k[c].to_numpy(dtype=np.int64), device=DEV) for c in ("category_num", "session", "sequence_image_id"))
     return out
 
 
@@ -68,7 +68,7 @@ def parse():
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--bs", type=int, default=1024)
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--wd", type=float, default=1.0)
+    p.add_argument("--wd", type=float, default=10.0)
     p.add_argument("--tau", type=float, default=0.1)
     p.add_argument("--drop", type=float, default=0.0)
     p.add_argument("--clip", type=float, default=2.0, help="clip single trials at this many sd before averaging")
@@ -77,29 +77,26 @@ def parse():
     p.add_argument("--hidden", type=int, default=512)
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
-    p.add_argument("--evoked", choices=["pos", "half"], default="pos", help="subtract the mean response per session and stream position, or also per half of the block")
     p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
-    p.add_argument("--alignpos", action="store_true", help="align stream positions as well as sessions")
-    p.add_argument("--tstd", action="store_true", help="standardize every time point separately")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
 
 
-def align(data, group, mu, sd, s):
-    """Move each group's channel covariance a fraction s of the way to the average over groups, in place."""
-    x = data["train"][0]
+def align(data, mu, sd, s):
+    """Move each session's channel covariance a fraction s of the way to the average over sessions, in place."""
+    x, sess = data["train"][0], data["train"][3]
     eye = torch.eye(x.shape[1], device=DEV)
     covs = {}
-    for g in group["train"].unique().tolist():
-        i = (group["train"] == g).nonzero()[:, 0]
+    for g in sess.unique().tolist():
+        i = (sess == g).nonzero()[:, 0]
         covs[g] = sum(torch.einsum("nct,ndt->cd", z, z) for z in ((x[j] - mu) / sd for j in i.split(4096))) / (len(i) * x.shape[2]) + 0.05 * eye
     root = lambda c, p: (lambda e, v: v * e**p @ v.T)(*torch.linalg.eigh(c))
     mean = root(sum(covs.values()) / len(covs), 0.5)
     for g, c in covs.items():
         w = s * mean @ root(c, -0.5) + (1 - s) * eye
-        for k, d in data.items():
-            for j in (group[k] == g).nonzero()[:, 0].split(4096):
+        for d in data.values():
+            for j in (d[3] == g).nonzero()[:, 0].split(4096):
                 d[0][j] = w @ ((d[0][j] - mu) / sd) * sd + mu
 
 
@@ -163,17 +160,17 @@ def main():
     for d in data.values():
         for c in d[0].split(4096):
             c -= c @ q @ q.T
+    # the response also depends on where in its stream of 20 an image falls, which says nothing about the image
     pos = {k: d[3] * 100 + d[4] for k, d in data.items()}
-    g = {k: pos[k] * 10 + (d[5] > 28) for k, d in data.items()} if a.evoked == "half" else pos
-    for u in g["train"].unique():
-        m = data["train"][0][g["train"] == u].mean(0)
+    for g in pos["train"].unique():
+        m = data["train"][0][pos["train"] == g].mean(0)
         for k, d in data.items():
-            d[0][g[k] == u] -= m
+            d[0][pos[k] == g] -= m
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
     for d in data.values():
         d[0].clamp_(mu - a.clip * sd, mu + a.clip * sd)
     if a.align:
-        align(data, pos if a.alignpos else {k: d[3] for k, d in data.items()}, mu, sd, a.align)
+        align(data, mu, sd, a.align)
     tw = {k: torch.cat([((c - mu) / sd).square().mean((1, 2) if a.ivdim == "trial" else 2, keepdim=True) for c in d[0].split(4096)]) ** -a.iv for k, d in data.items()}
     assert all(w.isfinite().all() for w in tw.values())
     x, img, cat = data.pop("train")[:3]
@@ -185,8 +182,7 @@ def main():
         held = torch.isin(cat, torch.tensor(np.random.default_rng(0).choice(cat.unique().cpu().numpy(), 200, replace=False), device=DEV))
         ev = average(x[held], img[held], cat[held], tw["train"][held])
         x, img, tw["train"] = x[~held], img[~held], tw["train"][~held]
-    dims = 0 if a.tstd else (0, 2)
-    mu, sd = x.mean(dims, keepdim=True), x.std(dims, keepdim=True)
+    mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
     x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1].half(), (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
     torch.cuda.empty_cache()  # the setup copies would otherwise crowd out the targets
     allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
