@@ -78,6 +78,8 @@ def parse():
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
     p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
+    p.add_argument("--lp", type=int, default=0, help="low-pass each trial at this many Hz")
+    p.add_argument("--tdrop", type=float, default=0.0, help="chance to leave a target out of a training step")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -136,7 +138,9 @@ def train(a, seed, x, img, tw, feats, ev):
             xb += a.noise / 2**0.5 * (x[q[:, 0]] - x[q[:, 1].clamp(min=0)]) * (q[:, 1] >= 0)[:, None, None]
         with torch.autocast("cuda", torch.float16):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
-        logits = z.float() @ t.float().T / a.tau
+        keep = (torch.rand(len(feats), device=DEV) >= a.tdrop).float()
+        keep = (keep / keep.mean().clamp(min=1 / len(feats))).repeat_interleave(z.shape[1] // len(feats))
+        logits = (z.float() * keep) @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
         loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
         opt.zero_grad(set_to_none=True)
@@ -160,6 +164,10 @@ def main():
     for d in data.values():
         for c in d[0].split(4096):
             c -= c @ q @ q.T
+            if a.lp:
+                f = torch.fft.rfft(c)  # 1 s epochs, so bin k is k Hz
+                f[..., a.lp + 1:] = 0
+                c.copy_(torch.fft.irfft(f, n))
     # the response also depends on where in its stream of 20 an image falls, which says nothing about the image
     pos = {k: d[3] * 100 + d[4] for k, d in data.items()}
     for g in pos["train"].unique():
