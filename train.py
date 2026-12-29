@@ -81,8 +81,7 @@ def parse():
     p.add_argument("--pca", type=int, default=256, help="keep this many principal directions of each target")
     p.add_argument("--hub", type=float, default=0.5, help="how much of each image's usual similarity to training EEG to subtract")
     p.add_argument("--hubk", type=int, default=1000, help="usual similarity is the mean over this many closest training images' EEG")
-    p.add_argument("--dir", type=float, default=0.5, help="weight of the EEG to image half of the loss")
-    p.add_argument("--hubsd", action="store_true", help="also divide by the spread of those similarities")
+    p.add_argument("--scan", action="store_true", help="print other ways of scoring the same model")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -133,10 +132,34 @@ def train(a, seed, x, img, tw, feats, ev):
             if a.hub:
                 ref = torch.cat([model.eeg(merge(r, (r >= 0)[..., None] * tw[r.clamp(min=0), :, 0])) @ t for r in reps.split(1024)])
                 sim -= a.hub * ref.topk(a.hubk, dim=0).values.mean(0)
-                if a.hubsd:
-                    sim /= ref.std(0)
         model.train()
         return sim
+
+    def scan():
+        model.eval()
+        show = lambda name, v: print(f"seed {seed} scan {name}: {{:.2f}}/{{:.2f}}".format(*retrieval(v, ev[2])), flush=True)
+        split = lambda z: z.view(len(z), len(feats), -1).transpose(0, 1).float()  # targets x rows x width
+        with torch.no_grad():
+            t = split(model.image([f[ev[1]].float() for f in feats])).mT
+            z = split(model.eeg(ev[0]))
+            e = split(torch.cat([model.eeg(merge(r, (r >= 0)[..., None] * tw[r.clamp(min=0), :, 0])) for r in reps.split(1024)]))
+            sim, ref = z @ t, e @ t
+            hub = lambda m, k=1000: m.topk(k, dim=-2).values.mean(-2, keepdim=True)
+            full = lambda si, re: si - 0.5 * hub(re)
+            show("base", full(sim.sum(0), ref.sum(0)))
+            show("hub per target", (sim - 0.5 * hub(ref)).sum(0))
+            for T in (0.01, 0.02, 0.05, 0.1):
+                show(f"softmax T {T}", sim.sum(0) - T * (ref.sum(0) / T).logsumexp(0))
+                show(f"half softmax T {T}", sim.sum(0) - 0.5 * T * (ref.sum(0) / T).logsumexp(0))
+            for i, name in enumerate(a.targets):
+                for w in (0, 2):
+                    c = torch.ones(len(feats), 1, 1, device=DEV)
+                    c[i] = w
+                    show(f"{name} x{w}", full((sim * c).sum(0), (ref * c).sum(0)))
+            for d in (1, 2, 4):
+                zs = sum(split(model.eeg(ev[0].roll(j, -1))) for j in (-d, 0, d)) / 3
+                show(f"shifts of {d}", full((zs @ t).sum(0), ref.sum(0)))
+        model.train()
 
     for step in range(1, a.steps + 1):
         b = torch.randperm(len(ids), device=DEV)[:a.bs]
@@ -149,7 +172,7 @@ def train(a, seed, x, img, tw, feats, ev):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
-        loss = a.dir * F.cross_entropy(logits, y) + (1 - a.dir) * F.cross_entropy(logits.T, y)
+        loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -159,6 +182,8 @@ def train(a, seed, x, img, tw, feats, ev):
         sched.step()
         if step % (a.steps // 6) == 0 and not a.test:
             print(f"seed {seed} step {step} loss {loss.item():.3f} val {retrieval(score(), ev[2])[1]:.2f}", flush=True)
+    if a.scan:
+        scan()
     return score()
 
 
