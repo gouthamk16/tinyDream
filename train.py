@@ -79,8 +79,6 @@ def parse():
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
     p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
     p.add_argument("--pca", type=int, default=256, help="keep this many principal directions of each target")
-    p.add_argument("--iwd", type=float, default=0.0, help="separate weight decay for the image projections")
-    p.add_argument("--robust", type=float, default=0.0, help="also clip at this many sd before the means are taken")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -113,8 +111,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps[inv[order], pos] = order
 
     model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
-    opt = torch.optim.AdamW([{"params": [*model.reader.parameters(), *model.heads.parameters()]},
-                             {"params": model.proj.parameters(), "weight_decay": a.iwd or a.wd}], lr=a.lr, weight_decay=a.wd)
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
 
@@ -164,12 +161,6 @@ def main():
     for d in data.values():
         for c in d[0].split(4096):
             c -= c @ q @ q.T
-    if a.robust:
-        mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
-        for d in data.values():
-            for c in d[0].split(4096):
-                c.clamp_(mu - a.robust * sd, mu + a.robust * sd)
-                c -= c @ q @ q.T
     # the response also depends on where in its stream of 20 an image falls, which says nothing about the image
     pos = {k: d[3] * 100 + d[4] for k, d in data.items()}
     for g in pos["train"].unique():
