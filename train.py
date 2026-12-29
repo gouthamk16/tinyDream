@@ -78,7 +78,7 @@ def parse():
     p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
     p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
-    p.add_argument("--pca", type=int, default=0, help="keep this many principal directions of each target")
+    p.add_argument("--pca", type=int, default=256, help="keep this many principal directions of each target")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -189,11 +189,9 @@ def main():
     allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
     feats = []
     for k in a.targets:
-        f = allf[k].to(DEV)
-        if a.pca:
-            g = f[img.unique()].float()
-            f = (f.float() @ torch.linalg.eigh(g.T @ g)[1][:, -a.pca:]).half()
-        feats.append(f)
+        f = allf[k].to(DEV).float()
+        g = f[img.unique()]
+        feats.append((f @ torch.linalg.eigh(g.T @ g)[1][:, -a.pca:]).half())  # not centred, that costs accuracy
 
     sims = [train(a, s, x, img, tw["train"], feats, ev) for s in a.seeds]
     res = np.array([retrieval(s, ev[2]) for s in sims])
