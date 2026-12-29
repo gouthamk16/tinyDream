@@ -26,7 +26,7 @@ def load(sub):
         x = torch.from_numpy(np.load(d / f"preprocessed_eeg_{name}_flat_f32.npy")).to(DEV)
         assert len(x) == len(k)
         img = k.image_path.str.rsplit("/", n=1).str[-1].str[:-4].astype(int).to_numpy(dtype=np.int64)
-        out[split] = x, torch.tensor(img, device=DEV), *(torch.tensor(k[c].to_numpy(dtype=np.int64), device=DEV) for c in ("category_num", "session", "sequence_image_id", "sequence_id"))
+        out[split] = x, torch.tensor(img, device=DEV), *(torch.tensor(k[c].to_numpy(dtype=np.int64), device=DEV) for c in ("category_num", "session", "sequence_image_id"))
     return out
 
 
@@ -79,8 +79,7 @@ def parse():
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
     p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
     p.add_argument("--pca", type=int, default=256, help="keep this many principal directions of each target")
-    p.add_argument("--nuis", type=int, default=0, help="project out this many main directions of the position responses from each trial")
-    p.add_argument("--habit", action="store_true", help="also subtract the mean response per stream number within a block")
+    p.add_argument("--encoder", action="store_true", help="also score with a model that predicts EEG from images")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -157,6 +156,49 @@ def train(a, seed, x, img, tw, feats, ev):
     return score()
 
 
+def encoding_scores(train_eeg, train_features, query_eeg, gallery_features, ridge, shrinkage):
+    """Log-likelihood ratio of each query EEG under the EEG a ridge regression predicts for each gallery image.
+
+    train_eeg and query_eeg are images x (channels * time), averaged over trials.
+    """
+    feature_mean = train_features.mean(0)
+    eeg_mean = train_eeg.mean(0)
+    features = train_features - feature_mean
+    eeg = train_eeg - eeg_mean
+    penalty = ridge * len(features) * torch.eye(features.shape[1], device=DEV)
+    weights = torch.linalg.solve(features.T @ features + penalty, features.T @ eeg)
+
+    residual = eeg - features @ weights
+    noise_cov = residual.T @ residual / len(residual)
+    noise_cov += shrinkage * noise_cov.diag().mean() * torch.eye(len(noise_cov), device=DEV)
+
+    predicted = (gallery_features - feature_mean) @ weights
+    whitened = torch.linalg.solve(noise_cov, predicted.T)
+    return (query_eeg - eeg_mean) @ whitened - (predicted.T * whitened).sum(0) / 2
+
+
+def compare_encoders(train_trials, train_images, train_categories, trial_weights, feats, ev, sims):
+    """Print how the encoding model scores alone and mixed with the trained models."""
+    train_eeg, image_ids, _ = average(train_trials, train_images, train_categories, trial_weights)
+    scaled = []
+    for target in feats:
+        target = target.float()
+        spread = target[image_ids].var(0).sum().sqrt()  # every target gets the same total variance
+        scaled.append(target / spread)
+    features = torch.cat(scaled, 1)
+
+    mixes = {"seed 0": sims[0], "all seeds": sum(sims)}
+    for ridge in (0.001, 0.01, 0.1, 1.0):
+        for shrinkage in (0.01, 0.1, 1.0):
+            encoded = encoding_scores(train_eeg.flatten(1), features[image_ids], ev[0].flatten(1), features[ev[1]], ridge, shrinkage)
+            results = ["alone {:.2f}/{:.2f}".format(*retrieval(encoded, ev[2]))]
+            for name, sim in mixes.items():
+                for share in (0.1, 0.25, 0.5):
+                    mixed = (1 - share) * sim / sim.std() + share * encoded / encoded.std()
+                    results.append("{} + {} {:.2f}/{:.2f}".format(name, share, *retrieval(mixed, ev[2])))
+            print(f"encoder ridge {ridge} shrinkage {shrinkage}: " + " | ".join(results), flush=True)
+
+
 def main():
     a, t0 = parse(), time.time()
     data = load(a.sub)
@@ -168,23 +210,10 @@ def main():
             c -= c @ q @ q.T
     # the response also depends on where in its stream of 20 an image falls, which says nothing about the image
     pos = {k: d[3] * 100 + d[4] for k, d in data.items()}
-    ms = []
     for g in pos["train"].unique():
         m = data["train"][0][pos["train"] == g].mean(0)
-        ms.append(m.flatten())
         for k, d in data.items():
             d[0][pos[k] == g] -= m
-    if a.habit:
-        for g in data["train"][5].unique():
-            m = data["train"][0][data["train"][5] == g].mean(0)
-            for d in data.values():
-                d[0][d[5] == g] -= m
-    if a.nuis:
-        v = torch.linalg.svd(torch.stack(ms), full_matrices=False)[2][:a.nuis]
-        for d in data.values():
-            for c in d[0].split(4096):
-                f = c.flatten(1)
-                c -= (f @ v.T @ v).view_as(c)
     mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
     for d in data.values():
         d[0].clamp_(mu - a.clip * sd, mu + a.clip * sd)
@@ -212,6 +241,8 @@ def main():
         feats.append((f @ torch.linalg.eigh(g.T @ g)[1][:, -a.pca:]).half())  # not centred, that costs accuracy
 
     sims = [train(a, s, x, img, tw["train"], feats, ev) for s in a.seeds]
+    if a.encoder:
+        compare_encoders(x, img, cat[~held], tw["train"], feats, ev, sims)
     res = np.array([retrieval(s, ev[2]) for s in sims])
     ens = retrieval(sum(sims), ev[2])
     print(f"FINAL {'TEST' if a.test else 'val'} top1 {res[:, 0].mean():.2f} top5 {res[:, 1].mean():.2f} "
