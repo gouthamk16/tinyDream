@@ -81,6 +81,8 @@ def parse():
     p.add_argument("--pca", type=int, default=256, help="keep this many principal directions of each target")
     p.add_argument("--hub", type=float, default=0.5, help="how much of each image's usual similarity to training EEG to subtract")
     p.add_argument("--hubk", type=int, default=1000, help="usual similarity is the mean over this many closest training images' EEG")
+    p.add_argument("--dir", type=float, default=0.5, help="weight of the EEG to image half of the loss")
+    p.add_argument("--hubsd", action="store_true", help="also divide by the spread of those similarities")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -131,6 +133,8 @@ def train(a, seed, x, img, tw, feats, ev):
             if a.hub:
                 ref = torch.cat([model.eeg(merge(r, (r >= 0)[..., None] * tw[r.clamp(min=0), :, 0])) @ t for r in reps.split(1024)])
                 sim -= a.hub * ref.topk(a.hubk, dim=0).values.mean(0)
+                if a.hubsd:
+                    sim /= ref.std(0)
         model.train()
         return sim
 
@@ -145,7 +149,7 @@ def train(a, seed, x, img, tw, feats, ev):
             z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
         logits = z.float() @ t.float().T / a.tau
         y = torch.arange(len(b), device=DEV)
-        loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
+        loss = a.dir * F.cross_entropy(logits, y) + (1 - a.dir) * F.cross_entropy(logits.T, y)
         opt.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
