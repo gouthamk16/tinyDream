@@ -61,10 +61,10 @@ def parse():
     p = argparse.ArgumentParser()
     p.add_argument("--sub", default="sub-01")
     p.add_argument("--targets", nargs="+", default=["rn50.l1.g4.blur", "rn50.l2.g4.blur", "rn50.l3.g2.blur", "rn50.l4.g2.blur",
-                            "rn50z.l1.g4.blur", "rn50z.l2.g4.blur", "rn50z.l3.g2.blur", "dino.l6", "dino.l9", "vitl.l12"],
+                            "rn50z.l1.g4.blur", "rn50z.l2.g4.blur", "rn50z.l3.g2.blur", "dino.l6", "dino.l9"],
                    help="keys of feats*.pt; .gN keeps an N x N grid of positions")
     p.add_argument("--t0", type=int, default=0)
-    p.add_argument("--t1", type=int, default=175, help="window in samples of 4 ms")
+    p.add_argument("--t1", type=int, default=150, help="window in samples of 4 ms")
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--bs", type=int, default=1024)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -79,8 +79,8 @@ def parse():
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
     p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
     p.add_argument("--pca", type=int, default=256, help="keep this many principal directions of each target")
-    p.add_argument("--early", type=int, default=0, help="spend this many of the 16 time bins on the first 300 ms")
-    p.add_argument("--hub", action="store_true", help="also score with each image's usual similarity to training EEG removed")
+    p.add_argument("--hub", type=float, default=0.5, help="how much of each image's usual similarity to training EEG to subtract")
+    p.add_argument("--hubk", type=int, default=1000, help="usual similarity is the mean over this many closest training images' EEG")
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -112,7 +112,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden, early=a.early).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -126,7 +126,11 @@ def train(a, seed, x, img, tw, feats, ev):
     def score():
         model.eval()
         with torch.no_grad():
-            sim = model.eeg(ev[0]) @ model.image([f[ev[1]].float() for f in feats]).T
+            t = model.image([f[ev[1]].float() for f in feats]).T
+            sim = model.eeg(ev[0]) @ t
+            if a.hub:
+                ref = torch.cat([model.eeg(merge(r, (r >= 0)[..., None] * tw[r.clamp(min=0), :, 0])) @ t for r in reps.split(1024)])
+                sim -= a.hub * ref.topk(a.hubk, dim=0).values.mean(0)
         model.train()
         return sim
 
@@ -151,16 +155,7 @@ def train(a, seed, x, img, tw, feats, ev):
         sched.step()
         if step % (a.steps // 6) == 0 and not a.test:
             print(f"seed {seed} step {step} loss {loss.item():.3f} val {retrieval(score(), ev[2])[1]:.2f}", flush=True)
-    sim = score()
-    if a.hub:
-        model.eval()
-        with torch.no_grad():
-            t = model.image([f[ev[1]].float() for f in feats])
-            ref = torch.cat([model.eeg(merge(r, (r >= 0)[..., None] * tw[r.clamp(min=0), :, 0])) @ t.T for r in reps.split(1024)])
-        for k in (10, 100, 1000, len(ref)):
-            m = ref.topk(k, dim=0).values.mean(0)
-            print(f"seed {seed} hub k {k}: " + " | ".join("{} {:.2f}/{:.2f}".format(s, *retrieval(sim - s * m, ev[2])) for s in (0, 0.25, 0.5, 1)), flush=True)
-    return sim
+    return score()
 
 
 def main():
