@@ -68,7 +68,7 @@ def parse():
     p.add_argument("--steps", type=int, default=1000)
     p.add_argument("--bs", type=int, default=1024)
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--wd", type=float, default=10.0)
+    p.add_argument("--wd", type=float, default=20.0)
     p.add_argument("--tau", type=float, default=0.1)
     p.add_argument("--drop", type=float, default=0.0)
     p.add_argument("--clip", type=float, default=2.0, help="clip single trials at this many sd before averaging")
@@ -79,9 +79,6 @@ def parse():
     p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
     p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
     p.add_argument("--pca", type=int, default=256, help="keep this many principal directions of each target")
-    p.add_argument("--flat", type=float, default=0.0, help="flatten the principal directions' scales, 1 whitens")
-    p.add_argument("--out", type=int, default=1024)
-    p.add_argument("--dim", type=int, default=128)
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
     return p.parse_args()
@@ -113,7 +110,7 @@ def train(a, seed, x, img, tw, feats, ev):
     reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
     reps[inv[order], pos] = order
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden, out=a.out, dim=a.dim).to(DEV)
+    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     scaler = torch.amp.GradScaler()
@@ -194,9 +191,7 @@ def main():
     for k in a.targets:
         f = allf[k].to(DEV).float()
         g = f[img.unique()]
-        e, v = (t[..., -a.pca:] for t in torch.linalg.eigh(g.T @ g))
-        f = f @ (v * (e / e.mean()) ** (-a.flat / 2))  # not centred, that costs accuracy
-        feats.append((f / f[img.unique()].norm(dim=1).mean()).half() if a.flat else f.half())
+        feats.append((f @ torch.linalg.eigh(g.T @ g)[1][:, -a.pca:]).half())  # not centred, that costs accuracy
 
     sims = [train(a, s, x, img, tw["train"], feats, ev) for s in a.seeds]
     res = np.array([retrieval(s, ev[2]) for s in sims])
