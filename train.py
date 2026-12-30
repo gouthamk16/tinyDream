@@ -171,7 +171,6 @@ class Dataset(NamedTuple):
 
 def load_dataset(subjects, use_test):
     """Queries are the test images, or 200 whole training categories that are then left out of training."""
-    eeg, noise, query_eeg = [], [], []
     for index, subject in enumerate(subjects):
         saved = torch.load(ROOT / "prepared" / f"{subject}.pt")
         if index == 0:
@@ -180,15 +179,20 @@ def load_dataset(subjects, use_test):
             held_categories = np.random.default_rng(0).choice(categories, VALIDATION_CATEGORIES, replace=False)
             held = torch.isin(train_category, torch.tensor(held_categories))
             test_image, test_category = saved["test_image"], saved["test_category"]
+            kept = torch.ones_like(held) if use_test else ~held
+            query_count = len(test_image) if use_test else int(held.sum())
+            shape = saved["train_eeg"].shape[1:]
+            # filled in place, because stacking 20 subjects would need twice the GPU memory for a moment
+            eeg = torch.empty(len(subjects), int(kept.sum()), *shape, dtype=torch.half, device=DEVICE)
+            noise = torch.empty(len(subjects), (eeg.shape[1] + 1) // 2, *shape, dtype=torch.half, device=DEVICE)
+            query_eeg = torch.empty(len(subjects), query_count, *shape, dtype=torch.half, device=DEVICE)
         assert torch.equal(saved["train_image"], train_image) and torch.equal(saved["test_image"], test_image), subject
-        kept = torch.ones_like(held) if use_test else ~held
-        eeg.append(saved["train_eeg"][kept].to(DEVICE))
-        noise.append(saved["train_noise"][kept][::2].to(DEVICE))  # half is plenty and saves GPU memory
-        query_eeg.append((saved["test_eeg"] if use_test else saved["train_eeg"][held]).to(DEVICE))
+        eeg[index] = saved["train_eeg"][kept]
+        noise[index] = saved["train_noise"][kept][::2]  # half is plenty and saves GPU memory
+        query_eeg[index] = saved["test_eeg"] if use_test else saved["train_eeg"][held]
     query_image = test_image if use_test else train_image[held]
     query_category = test_category if use_test else train_category[held]
-    return Dataset(torch.stack(eeg), torch.stack(noise), train_image[kept].to(DEVICE),
-                   torch.stack(query_eeg), query_image.to(DEVICE), query_category.to(DEVICE))
+    return Dataset(eeg, noise, train_image[kept].to(DEVICE), query_eeg, query_image.to(DEVICE), query_category.to(DEVICE))
 
 
 def load_targets(names, train_image):
