@@ -1,7 +1,13 @@
+"""EEG to image retrieval on Alljoined-1.6M.
+
+python train.py --prepare sub-01 ...   clean and average raw recordings into data/prepared (once per subject, CPU is fine)
+python train.py                        train one model on every prepared subject and score each of them
+"""
 import argparse
 import os
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -11,203 +17,287 @@ import torch.nn.functional as F
 from model import Retriever
 
 ROOT = Path(os.environ.get("EEG_ROOT", "data"))
-DEV = "cuda"
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+CHUNK = 4096  # trials handled at once
+
+WINDOW = 150  # samples of 4 ms, so 600 ms from image onset
+CLIP_SD = 2.0  # single trials are clipped at this many standard deviations
+ALIGN_SHARE = 0.5  # how far each session's channel covariance moves towards the average one
+COVARIANCE_RIDGE = 0.05
+POWER_EXPONENT = -0.5  # weight of a trial's channel in an average, as a power of its mean square
+
+VALIDATION_CATEGORIES = 200
+TARGETS = ["rn50.l1.g4.blur", "rn50.l2.g4.blur", "rn50.l3.g2.blur", "rn50.l4.g2.blur",
+           "rn50z.l1.g4.blur", "rn50z.l2.g4.blur", "rn50z.l3.g2.blur", "dino.l6", "dino.l9"]
+TARGET_DIRECTIONS = 256  # principal directions kept of each target
+TEMPERATURE = 0.1
+EVALUATIONS_PER_RUN = 4
 
 
-# ---- the ruler: data, split and metric are frozen during autoresearch ----
+# ---- preparing one subject ----
 
-def load(sub):
-    """{split: (single trials, image index, category, session, position in the image stream), one row per trial}"""
-    d = ROOT / "preprocessed_eeg" / sub
-    m = pd.read_parquet(d / "experiment_metadata_categories.parquet")
-    out = {}
-    for split, name in [("train", "training"), ("test", "test")]:
-        k = m[(m.partition == f"stim_{split}") & ~m.dropped]
-        x = torch.from_numpy(np.load(d / f"preprocessed_eeg_{name}_flat_f32.npy")).to(DEV)
-        assert len(x) == len(k)
-        img = k.image_path.str.rsplit("/", n=1).str[-1].str[:-4].astype(int).to_numpy(dtype=np.int64)
-        out[split] = x, torch.tensor(img, device=DEV), *(torch.tensor(k[c].to_numpy(dtype=np.int64), device=DEV) for c in ("category_num", "session", "sequence_image_id"))
-    return out
+class Trials(NamedTuple):
+    eeg: torch.Tensor  # (trials, channels, samples)
+    image: torch.Tensor
+    category: torch.Tensor
+    session: torch.Tensor
+    position: torch.Tensor  # place of the image in its stream of 20
 
 
-def average(x, img, cat, w):
-    """Weighted mean over all repetitions of each image -> (x, img, cat), one row per image."""
-    ids, inv = img.unique(return_inverse=True)
-    n = torch.zeros(len(ids), *w.shape[1:], device=DEV).index_add_(0, inv, w)
-    s = torch.zeros(len(ids), *x.shape[1:], device=DEV).index_add_(0, inv, x * w)
-    return s / n, ids, torch.zeros_like(ids).scatter_(0, inv, cat)
+def load_trials(folder, metadata, split, file_name):
+    rows = metadata[(metadata.partition == split) & ~metadata.dropped]
+    raw = np.load(folder / file_name, allow_pickle=True)
+    eeg = torch.from_numpy(np.asarray(raw["preprocessed_eeg_data"], dtype=np.float32))
+    assert len(eeg) == len(rows), (folder, split, len(eeg), len(rows))
+    image = rows.image_path.str.rsplit("/", n=1).str[-1].str[:-4].astype(int)
+    columns = [image, rows.category_num, rows.session, rows.sequence_image_id]
+    return Trials(eeg, *(torch.tensor(column.to_numpy(dtype=np.int64)) for column in columns))
 
 
-def retrieval(sim, cat):
+def remove_position_response(train, test):
+    """The response also depends on where in its stream an image falls, which says nothing about the image."""
+    train_group = train.session * 100 + train.position
+    test_group = test.session * 100 + test.position
+    for group in train_group.unique():
+        response = train.eeg[train_group == group].mean(0)
+        train.eeg[train_group == group] -= response
+        test.eeg[test_group == group] -= response
+
+
+def symmetric_power(matrix, exponent):
+    values, vectors = torch.linalg.eigh(matrix)
+    return vectors * values**exponent @ vectors.T
+
+
+def align_sessions(train, test):
+    """Move each session's channel covariance part of the way to the average over sessions, in place."""
+    identity = torch.eye(train.eeg.shape[1])
+    covariances = {}
+    for session in train.session.unique().tolist():
+        eeg = train.eeg[train.session == session]
+        total = sum(torch.einsum("nct,ndt->cd", chunk, chunk) for chunk in eeg.split(CHUNK))
+        covariances[session] = total / (len(eeg) * eeg.shape[2]) + COVARIANCE_RIDGE * identity
+    target = symmetric_power(sum(covariances.values()) / len(covariances), 0.5)
+    for session, covariance in covariances.items():
+        full_move = target @ symmetric_power(covariance, -0.5)
+        mixing = ALIGN_SHARE * full_move + (1 - ALIGN_SHARE) * identity
+        for trials in (train, test):
+            for rows in (trials.session == session).nonzero()[:, 0].split(CHUNK):
+                trials.eeg[rows] = mixing @ trials.eeg[rows]
+
+
+def average_repeats(trials):
+    """Weighted mean over the repeats of each image, quieter trials counting more -> (eeg, image, category)."""
+    weight = trials.eeg.square().mean(2, keepdim=True) ** POWER_EXPONENT
+    assert weight.isfinite().all()
+    images, row = trials.image.unique(return_inverse=True)
+    weight_sum = torch.zeros(len(images), *weight.shape[1:]).index_add_(0, row, weight)
+    eeg_sum = torch.zeros(len(images), *trials.eeg.shape[1:]).index_add_(0, row, trials.eeg * weight)
+    category = torch.zeros_like(images).scatter_(0, row, trials.category)
+    return eeg_sum / weight_sum, images, category
+
+
+def repeat_noise(trials):
+    """Difference of two repeats of each image, scaled to the noise of one trial. Zero where an image has one trial."""
+    images, row = trials.image.unique(return_inverse=True)
+    order = row.argsort(stable=True)
+    count = torch.bincount(row)
+    first = count.cumsum(0) - count
+    second = first + (count > 1)
+    return (trials.eeg[order[first]] - trials.eeg[order[second]]) / 2**0.5
+
+
+def prepare(subject):
+    folder = ROOT / "preprocessed_eeg" / subject
+    metadata = pd.read_parquet(folder / "experiment_metadata_categories.parquet")
+    train = load_trials(folder, metadata, "stim_train", "preprocessed_eeg_training_flat.npy")
+    test = load_trials(folder, metadata, "stim_test", "preprocessed_eeg_test_flat.npy")
+    for trials in (train, test):
+        trials.eeg.sub_(trials.eeg.mean(2, keepdim=True))
+    remove_position_response(train, test)
+    mean = train.eeg.mean((0, 2), keepdim=True)
+    sd = train.eeg.std((0, 2), keepdim=True)
+    for trials in (train, test):
+        trials.eeg.sub_(mean).div_(sd).clamp_(-CLIP_SD, CLIP_SD)
+    align_sessions(train, test)
+
+    train_eeg, train_image, train_category = average_repeats(train)
+    test_eeg, test_image, test_category = average_repeats(test)
+    noise = repeat_noise(train)
+    mean = train.eeg.mean((0, 2), keepdim=True)
+    sd = train.eeg.std((0, 2), keepdim=True)
+    out = ROOT / "prepared" / f"{subject}.pt"
+    out.parent.mkdir(exist_ok=True)
+    torch.save({
+        "train_eeg": ((train_eeg - mean) / sd)[..., :WINDOW].half(), "train_noise": (noise / sd)[..., :WINDOW].half(),
+        "train_image": train_image, "train_category": train_category,
+        "test_eeg": ((test_eeg - mean) / sd)[..., :WINDOW].half(), "test_image": test_image, "test_category": test_category,
+    }, out)
+    print(f"{subject} train {tuple(train_eeg.shape)} test {tuple(test_eeg.shape)} channel sd {sd.min():.3f} to {sd.max():.3f}", flush=True)
+
+
+# ---- scoring, frozen during autoresearch ----
+
+def retrieval(similarity, category):
     """200-way top-1/top-5 (%) from a square query x image similarity, distractors from other categories only.
 
     With exactly 199 distractors this is the plain rank. With more, it is the expected accuracy over
     random 200-way galleries, which is far less noisy than drawing a few of them.
     """
-    other = cat[:, None] != cat[None]
-    n = other.sum(1)
-    own = sim.diag()[:, None]
-    better = (((sim > own) + 0.5 * (sim == own)) * other).sum(1)  # ties cost half, so a collapsed model can't win
-    if (n == 199).all():
+    other = category[:, None] != category[None]
+    distractors = other.sum(1)
+    own = similarity.diag()[:, None]
+    # ties cost half, so a collapsed model can't win
+    better = (((similarity > own) + 0.5 * (similarity == own)) * other).sum(1)
+    if (distractors == 199).all():
         return [(better < k).float().mean().item() * 100 for k in (1, 5)]
-    pmf = torch.distributions.Binomial(199, (better / n).double().clamp(1e-12, 1 - 1e-12))
-    cdf = torch.stack([pmf.log_prob(torch.tensor(float(k), device=DEV)).exp() for k in range(5)]).cumsum(0)
-    return [cdf[0].mean().item() * 100, cdf[4].mean().item() * 100]
+    share_better = (better / distractors).double().clamp(1e-12, 1 - 1e-12)
+    ranks = torch.distributions.Binomial(199, share_better)
+    chance = torch.stack([ranks.log_prob(torch.tensor(float(k), device=similarity.device)).exp() for k in range(5)])
+    return [chance[0].mean().item() * 100, chance.sum(0).mean().item() * 100]
 
 
-# ---- everything below is fair game ----
+# ---- training ----
 
-def parse():
-    p = argparse.ArgumentParser()
-    p.add_argument("--sub", default="sub-01")
-    p.add_argument("--targets", nargs="+", default=["rn50.l1.g4.blur", "rn50.l2.g4.blur", "rn50.l3.g2.blur", "rn50.l4.g2.blur",
-                            "rn50z.l1.g4.blur", "rn50z.l2.g4.blur", "rn50z.l3.g2.blur", "dino.l6", "dino.l9"],
-                   help="keys of feats*.pt; .gN keeps an N x N grid of positions")
-    p.add_argument("--t0", type=int, default=0)
-    p.add_argument("--t1", type=int, default=150, help="window in samples of 4 ms")
-    p.add_argument("--steps", type=int, default=1000)
-    p.add_argument("--bs", type=int, default=1024)
-    p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--wd", type=float, default=20.0)
-    p.add_argument("--tau", type=float, default=0.1)
-    p.add_argument("--drop", type=float, default=0.0)
-    p.add_argument("--clip", type=float, default=2.0, help="clip single trials at this many sd before averaging")
-    p.add_argument("--iv", type=float, default=0.5, help="weight trials by power ** -iv when averaging")
-    p.add_argument("--ivdim", choices=["trial", "chan"], default="chan")
-    p.add_argument("--hidden", type=int, default=512)
-    p.add_argument("--noise", type=float, default=0.3, help="scale of added EEG noise, the difference of two trials of one image")
-    p.add_argument("--drift", type=int, default=1, help="remove this many slowest cosines from each trial, 1 is the mean")
-    p.add_argument("--align", type=float, default=0.5, help="how far to map each session's channel covariance onto the average one")
-    p.add_argument("--pca", type=int, default=256, help="keep this many principal directions of each target")
-    p.add_argument("--fraction", type=float, default=1.0, help="train on this share of the training images, for a learning curve")
-    p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
-    p.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
-    return p.parse_args()
+class Dataset(NamedTuple):
+    """Subjects come first in every EEG tensor; the images are the same for all of them."""
+    eeg: torch.Tensor  # (subjects, images, channels, samples), mean over repeats
+    noise: torch.Tensor  # same shape, the difference of two repeats
+    image: torch.Tensor
+    query_eeg: torch.Tensor  # (subjects, queries, channels, samples)
+    query_image: torch.Tensor
+    query_category: torch.Tensor
 
 
-def align(data, mu, sd, s):
-    """Move each session's channel covariance a fraction s of the way to the average over sessions, in place."""
-    x, sess = data["train"][0], data["train"][3]
-    eye = torch.eye(x.shape[1], device=DEV)
-    covs = {}
-    for g in sess.unique().tolist():
-        i = (sess == g).nonzero()[:, 0]
-        covs[g] = sum(torch.einsum("nct,ndt->cd", z, z) for z in ((x[j] - mu) / sd for j in i.split(4096))) / (len(i) * x.shape[2]) + 0.05 * eye
-    root = lambda c, p: (lambda e, v: v * e**p @ v.T)(*torch.linalg.eigh(c))
-    mean = root(sum(covs.values()) / len(covs), 0.5)
-    for g, c in covs.items():
-        w = s * mean @ root(c, -0.5) + (1 - s) * eye
-        for d in data.values():
-            for j in (d[3] == g).nonzero()[:, 0].split(4096):
-                d[0][j] = w @ ((d[0][j] - mu) / sd) * sd + mu
+def load_dataset(subjects, use_test):
+    """Queries are the test images, or 200 whole training categories that are then left out of training."""
+    eeg, noise, query_eeg = [], [], []
+    for index, subject in enumerate(subjects):
+        saved = torch.load(ROOT / "prepared" / f"{subject}.pt")
+        if index == 0:
+            train_image, train_category = saved["train_image"], saved["train_category"]
+            categories = train_category.unique().numpy()
+            held_categories = np.random.default_rng(0).choice(categories, VALIDATION_CATEGORIES, replace=False)
+            held = torch.isin(train_category, torch.tensor(held_categories))
+            test_image, test_category = saved["test_image"], saved["test_category"]
+        assert torch.equal(saved["train_image"], train_image) and torch.equal(saved["test_image"], test_image), subject
+        kept = torch.ones_like(held) if use_test else ~held
+        eeg.append(saved["train_eeg"][kept].to(DEVICE))
+        noise.append(saved["train_noise"][kept].to(DEVICE))
+        query_eeg.append((saved["test_eeg"] if use_test else saved["train_eeg"][held]).to(DEVICE))
+    query_image = test_image if use_test else train_image[held]
+    query_category = test_category if use_test else train_category[held]
+    return Dataset(torch.stack(eeg), torch.stack(noise), train_image[kept].to(DEVICE),
+                   torch.stack(query_eeg), query_image.to(DEVICE), query_category.to(DEVICE))
 
 
-def train(a, seed, x, img, tw, feats, ev):
-    """ev: (averaged EEG, image index, category) to score. Returns the final query x image similarity."""
+def load_targets(names, train_image):
+    """Image features by image number, reduced to the main directions of the training images."""
+    stored = {}
+    for path in sorted(ROOT.glob("feats*.pt")):
+        stored.update(torch.load(path, mmap=True))
+    targets = []
+    for name in names:
+        features = stored[name].to(DEVICE).float()
+        seen = features[train_image]
+        directions = torch.linalg.eigh(seen.T @ seen)[1][:, -TARGET_DIRECTIONS:]  # not centred, that costs accuracy
+        targets.append((features @ directions).half())
+    return targets
+
+
+@torch.no_grad()
+def score(model, data, targets):
+    """[top-1, top-5] of every subject, as a (subjects, 2) array."""
+    images = model.image([target[data.query_image].float() for target in targets]).T
+    results = []
+    for index in range(len(data.eeg)):
+        subject = torch.tensor([index], device=DEVICE)
+        reference = torch.cat([model.eeg(chunk.float(), subject) @ images for chunk in data.eeg[index].split(1024)])
+        # some images match any EEG, so discount each one by how well it matches this subject's training EEG
+        popularity = TEMPERATURE * (reference / TEMPERATURE).logsumexp(0)
+        similarity = model.eeg(data.query_eeg[index].float(), subject) @ images - popularity
+        results.append(retrieval(similarity, data.query_category))
+    return np.array(results)
+
+
+def train(args, seed, data, targets):
     torch.manual_seed(seed)
-    ids, inv = img.unique(return_inverse=True)
-    order, cnt = inv.argsort(), torch.bincount(inv)
-    pos = torch.arange(len(inv), device=DEV) - (cnt.cumsum(0) - cnt)[inv[order]]
-    reps = torch.full((len(ids), int(cnt.max())), -1, device=DEV)  # trials of image ids[i], padded with -1
-    reps[inv[order], pos] = order
+    subjects, images = data.eeg.shape[:2]
+    model = Retriever([target.shape[1] for target in targets], subjects, hidden=args.hidden).to(DEVICE)
+    model.remix.requires_grad_(subjects > 1 and not args.no_remix)
+    shared = [parameter for name, parameter in model.named_parameters() if name != "remix"]
+    optimizer = torch.optim.AdamW([{"params": shared, "weight_decay": args.wd},
+                                   {"params": [model.remix], "weight_decay": args.remix_wd}], lr=args.lr)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, args.lr, total_steps=args.steps, pct_start=0.05)
+    scaler = torch.amp.GradScaler(DEVICE)
+    answer = torch.arange(min(args.bs, images), device=DEVICE)
 
-    model = Retriever([f.shape[1] for f in feats], drop=a.drop, hidden=a.hidden).to(DEV)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
-    scaler = torch.amp.GradScaler()
-
-    def merge(r, w):
-        """Weighted mean of the trials in each row of r."""
-        i, k = (r >= 0).nonzero(as_tuple=True)
-        w = w / w.sum(1, keepdim=True)
-        return torch.zeros(len(r), *x.shape[1:], device=DEV).index_add_(0, i, x[r[i, k]] * w[i, k, :, None])
-
-    def score():
-        model.eval()
-        with torch.no_grad():
-            t = model.image([f[ev[1]].float() for f in feats]).T
-            ref = torch.cat([model.eeg(merge(r, (r >= 0)[..., None] * tw[r.clamp(min=0), :, 0])) @ t for r in reps.split(1024)])
-            # some images match any EEG, so discount each one by how well it matches the training EEG
-            sim = model.eeg(ev[0]) @ t - a.tau * (ref / a.tau).logsumexp(0)
-        model.train()
-        return sim
-
-    for step in range(1, a.steps + 1):
-        b = torch.randperm(len(ids), device=DEV)[:a.bs]
-        r = reps[b]
-        xb = merge(r, (r >= 0)[..., None] * tw[r.clamp(min=0), :, 0])
-        if a.noise:
-            q = reps[torch.randperm(len(ids), device=DEV)[:a.bs], :2]
-            xb += a.noise / 2**0.5 * (x[q[:, 0]] - x[q[:, 1].clamp(min=0)]) * (q[:, 1] >= 0)[:, None, None]
-        with torch.autocast("cuda", torch.float16):
-            z, t = model.eeg(xb), model.image([f[ids[b]].float() for f in feats])
-        logits = z.float() @ t.float().T / a.tau
-        y = torch.arange(len(b), device=DEV)
-        loss = (F.cross_entropy(logits, y) + F.cross_entropy(logits.T, y)) / 2
-        opt.zero_grad(set_to_none=True)
+    for step in range(1, args.steps + 1):
+        # every image at most once per batch, so that all others are true negatives
+        chosen = torch.randperm(images, device=DEVICE)[:args.bs]
+        subject = torch.randint(subjects, chosen.shape, device=DEVICE)
+        noise_source = torch.randperm(images, device=DEVICE)[:args.bs]
+        eeg = data.eeg[subject, chosen].float() + args.noise * data.noise[subject, noise_source].float()
+        with torch.autocast(DEVICE, torch.float16):
+            eeg_embedding = model.eeg(eeg, subject)
+            image_embedding = model.image([target[data.image[chosen]].float() for target in targets])
+        logits = eeg_embedding.float() @ image_embedding.float().T / TEMPERATURE
+        loss = (F.cross_entropy(logits, answer) + F.cross_entropy(logits.T, answer)) / 2
+        optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
-        scaler.unscale_(opt)
+        scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        scaler.step(opt)
+        scaler.step(optimizer)
         scaler.update()
-        sched.step()
-        if step % (a.steps // 6) == 0 and not a.test:
-            print(f"seed {seed} step {step} loss {loss.item():.3f} val {retrieval(score(), ev[2])[1]:.2f}", flush=True)
-    return score()
+        schedule.step()
+        if step % (args.steps // EVALUATIONS_PER_RUN) == 0 and step < args.steps and not args.test:
+            print(f"seed {seed} step {step} loss {loss.item():.3f} val {score(model, data, targets)[:, 1].mean():.2f}", flush=True)
+    return score(model, data, targets)
+
+
+def parse_arguments():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prepare", nargs="+", metavar="SUBJECT", help="clean these raw recordings, then stop")
+    parser.add_argument("--subjects", nargs="+", help="default: all prepared ones")
+    parser.add_argument("--solo", action="store_true", help="train a separate model for each subject")
+    parser.add_argument("--targets", nargs="+", default=TARGETS, help="keys of feats*.pt; .gN keeps an N x N grid of positions")
+    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--bs", type=int, default=1024)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--wd", type=float, default=20.0)
+    parser.add_argument("--no-remix", action="store_true", help="treat all subjects as one person")
+    parser.add_argument("--remix-wd", type=float, default=1.0)
+    parser.add_argument("--hidden", type=int, default=512)
+    parser.add_argument("--noise", type=float, default=0.3, help="scale of added single-trial noise")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    parser.add_argument("--test", action="store_true", help="milestones only: train on every category, score the test set")
+    return parser.parse_args()
 
 
 def main():
-    a, t0 = parse(), time.time()
-    data = load(a.sub)
-    n = data["train"][0].shape[2]
-    q = torch.cos(torch.pi / n * (torch.arange(n, device=DEV) + 0.5)[:, None] * torch.arange(a.drift, device=DEV))
-    q /= q.norm(dim=0)
-    for d in data.values():
-        for c in d[0].split(4096):
-            c -= c @ q @ q.T
-    # the response also depends on where in its stream of 20 an image falls, which says nothing about the image
-    pos = {k: d[3] * 100 + d[4] for k, d in data.items()}
-    for g in pos["train"].unique():
-        m = data["train"][0][pos["train"] == g].mean(0)
-        for k, d in data.items():
-            d[0][pos[k] == g] -= m
-    mu, sd = data["train"][0].mean((0, 2), keepdim=True), data["train"][0].std((0, 2), keepdim=True)
-    for d in data.values():
-        d[0].clamp_(mu - a.clip * sd, mu + a.clip * sd)
-    if a.align:
-        align(data, mu, sd, a.align)
-    tw = {k: torch.cat([((c - mu) / sd).square().mean((1, 2) if a.ivdim == "trial" else 2, keepdim=True) for c in d[0].split(4096)]) ** -a.iv for k, d in data.items()}
-    assert all(w.isfinite().all() for w in tw.values())
-    x, img, cat = data.pop("train")[:3]
-    if a.test:
-        ev = average(*data["test"][:3], tw["test"])
-    else:
-        del data["test"]
-        # zero-shot validation: 200 whole categories (10 images each), same split for every seed and experiment
-        held = torch.isin(cat, torch.tensor(np.random.default_rng(0).choice(cat.unique().cpu().numpy(), 200, replace=False), device=DEV))
-        ev = average(x[held], img[held], cat[held], tw["train"][held])
-        kept = ~held
-        if a.fraction < 1:
-            image_ids = img[~held].unique()
-            shuffled = image_ids[torch.randperm(len(image_ids), generator=torch.Generator(DEV).manual_seed(0), device=DEV)]
-            kept = torch.isin(img, shuffled[:int(a.fraction * len(image_ids))])
-        x, img, tw["train"] = x[kept], img[kept], tw["train"][kept]
-    mu, sd = x.mean((0, 2), keepdim=True), x.std((0, 2), keepdim=True)
-    x, ev = x.sub_(mu).div_(sd)[..., a.t0:a.t1].half(), (((ev[0] - mu) / sd)[..., a.t0:a.t1], *ev[1:])
-    torch.cuda.empty_cache()  # the setup copies would otherwise crowd out the targets
-    allf = {k: v for f in sorted(ROOT.glob("feats*.pt")) for k, v in torch.load(f, mmap=True).items()}
-    feats = []
-    for k in a.targets:
-        f = allf[k].to(DEV).float()
-        g = f[img.unique()]
-        feats.append((f @ torch.linalg.eigh(g.T @ g)[1][:, -a.pca:]).half())  # not centred, that costs accuracy
+    args, start = parse_arguments(), time.time()
+    if args.prepare:
+        for subject in args.prepare:
+            prepare(subject)
+        return
 
-    sims = [train(a, s, x, img, tw["train"], feats, ev) for s in a.seeds]
-    res = np.array([retrieval(s, ev[2]) for s in sims])
-    ens = retrieval(sum(sims), ev[2])
-    print(f"FINAL {'TEST' if a.test else 'val'} top1 {res[:, 0].mean():.2f} top5 {res[:, 1].mean():.2f} "
-          f"| seed sd {res[:, 0].std():.2f}/{res[:, 1].std():.2f} | seed-ensemble {ens[0]:.2f}/{ens[1]:.2f} "
-          f"| gpu {torch.cuda.max_memory_allocated() / 2**30:.1f}GB | {time.time() - t0:.0f}s")
+    subjects = args.subjects or sorted(path.stem for path in (ROOT / "prepared").glob("sub-*.pt"))
+    groups = [[subject] for subject in subjects] if args.solo else [subjects]
+    results = []  # one (seeds, subjects, 2) array per group
+    for group in groups:
+        data = load_dataset(group, args.test)
+        targets = load_targets(args.targets, data.image)
+        results.append(np.stack([train(args, seed, data, targets) for seed in args.seeds]))
+        del data
+    results = np.concatenate(results, axis=1)
+
+    for subject, (top1, top5) in zip(subjects, results.mean(0)):
+        print(f"{subject} top1 {top1:.2f} top5 {top5:.2f}")
+    top1, top5 = results.mean((0, 1))
+    sd1, sd5 = results.mean(1).std(0)
+    memory = torch.cuda.max_memory_allocated() / 2**30 if DEVICE == "cuda" else 0
+    print(f"FINAL {'TEST' if args.test else 'val'} top1 {top1:.2f} top5 {top5:.2f} | seed sd {sd1:.2f}/{sd5:.2f} "
+          f"| {len(subjects)} subjects | gpu {memory:.1f}GB | {time.time() - start:.0f}s")
 
 
 if __name__ == "__main__":
