@@ -21,6 +21,7 @@ from model import Retriever
 ROOT = Path(os.environ.get("EEG_ROOT", "data"))
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 CHUNK = 4096  # trials handled at once
+NOISE_STRIDE = 4  # noise of every 4th image is plenty and saves GPU memory
 
 WINDOW = 150  # samples of 4 ms, so 600 ms from image onset
 CLIP_SD = 2.0  # single trials are clipped at this many standard deviations
@@ -164,7 +165,7 @@ def retrieval(similarity, category):
 class Dataset(NamedTuple):
     """Subjects come first in every EEG tensor; the images are the same for all of them."""
     eeg: torch.Tensor  # (subjects, images, channels, samples), mean over repeats
-    noise: torch.Tensor  # the difference of two repeats, for every other image
+    noise: torch.Tensor  # the difference of two repeats, for every NOISE_STRIDE-th image
     image: torch.Tensor
     query_eeg: torch.Tensor  # (subjects, queries, channels, samples)
     query_image: torch.Tensor
@@ -186,11 +187,11 @@ def load_dataset(subjects, use_test):
             shape = saved["train_eeg"].shape[1:]
             # filled in place, because stacking 20 subjects would need twice the GPU memory for a moment
             eeg = torch.empty(len(subjects), int(kept.sum()), *shape, dtype=torch.half, device=DEVICE)
-            noise = torch.empty(len(subjects), (eeg.shape[1] + 1) // 2, *shape, dtype=torch.half, device=DEVICE)
+            noise = torch.empty(len(subjects), len(range(0, eeg.shape[1], NOISE_STRIDE)), *shape, dtype=torch.half, device=DEVICE)
             query_eeg = torch.empty(len(subjects), query_count, *shape, dtype=torch.half, device=DEVICE)
         assert torch.equal(saved["train_image"], train_image) and torch.equal(saved["test_image"], test_image), subject
         eeg[index] = saved["train_eeg"][kept]
-        noise[index] = saved["train_noise"][kept][::2]  # half is plenty and saves GPU memory
+        noise[index] = saved["train_noise"][kept][::NOISE_STRIDE]
         query_eeg[index] = saved["test_eeg"] if use_test else saved["train_eeg"][held]
     query_image = test_image if use_test else train_image[held]
     query_category = test_category if use_test else train_category[held]
