@@ -1,7 +1,8 @@
 """EEG to image retrieval on Alljoined-1.6M.
 
 python train.py --prepare sub-01 ...   clean and average raw recordings into data/prepared (once per subject, CPU is fine)
-python train.py                        train one model on every prepared subject and score each of them
+python train.py                        train a model for each prepared subject and score them
+python train.py --shared               train one model on all of them together
 """
 import argparse
 import os
@@ -263,7 +264,7 @@ def parse_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--prepare", nargs="+", metavar="SUBJECT", help="clean these raw recordings, then stop")
     parser.add_argument("--subjects", nargs="+", help="default: all prepared ones")
-    parser.add_argument("--solo", action="store_true", help="train a separate model for each subject")
+    parser.add_argument("--shared", action="store_true", help="train one model on all subjects instead of one each")
     parser.add_argument("--targets", nargs="+", default=TARGETS, help="keys of feats*.pt; .gN keeps an N x N grid of positions")
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--bs", type=int, default=1024)
@@ -286,7 +287,7 @@ def main():
         return
 
     subjects = args.subjects or sorted(path.stem for path in (ROOT / "prepared").glob("sub-*.pt"))
-    groups = [[subject] for subject in subjects] if args.solo else [subjects]
+    groups = [subjects] if args.shared else [[subject] for subject in subjects]
     results = []  # one (seeds, subjects, 2) array per group
     for group in groups:
         data = load_dataset(group, args.test)
