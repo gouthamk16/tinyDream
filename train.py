@@ -1,8 +1,7 @@
 """EEG to image retrieval on Alljoined-1.6M.
 
 python train.py --prepare sub-01 ...   clean and average raw recordings into data/prepared (once per subject, CPU is fine)
-python train.py                        train a model for each prepared subject and score them
-python train.py --shared               train one model on all of them together
+python train.py                        train one model on all prepared subjects, then fine-tune a copy on each and score it
 """
 import argparse
 import copy
@@ -284,15 +283,14 @@ def parse_arguments():
     parser = argparse.ArgumentParser()
     parser.add_argument("--prepare", nargs="+", metavar="SUBJECT", help="clean these raw recordings, then stop")
     parser.add_argument("--subjects", nargs="+", help="default: all prepared ones")
-    parser.add_argument("--shared", action="store_true", help="train one model on all subjects instead of one each")
     parser.add_argument("--targets", nargs="+", default=TARGETS, help="keys of feats*.pt; .gN keeps an N x N grid of positions")
-    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--steps", type=int, default=4000, help="of the model shared by all subjects")
     parser.add_argument("--bs", type=int, default=1024)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--wd", type=float, default=20.0)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--wd", type=float, default=0.2)
     parser.add_argument("--no-remix", action="store_true", help="treat all subjects as one person")
     parser.add_argument("--remix-wd", type=float, default=1.0)
-    parser.add_argument("--finetune", type=int, default=0, metavar="STEPS", help="after --shared, train a copy on each subject")
+    parser.add_argument("--finetune", type=int, default=600, metavar="STEPS", help="of the copy then trained on each subject; 0 skips it")
     parser.add_argument("--finetune-lr", type=float, default=1e-4)
     parser.add_argument("--finetune-wd", type=float, default=20.0)
     parser.add_argument("--hidden", type=int, default=512)
@@ -310,14 +308,9 @@ def main():
         return
 
     subjects = args.subjects or sorted(path.stem for path in (ROOT / "prepared").glob("sub-*.pt"))
-    groups = [subjects] if args.shared else [[subject] for subject in subjects]
-    results = []  # one (seeds, subjects, 2) array per group
-    for group in groups:
-        data = load_dataset(group, args.test)
-        targets = load_targets(args.targets, data.image)
-        results.append(np.stack([train(args, seed, data, targets) for seed in args.seeds]))
-        del data
-    results = np.concatenate(results, axis=1)
+    data = load_dataset(subjects, args.test)
+    targets = load_targets(args.targets, data.image)
+    results = np.stack([train(args, seed, data, targets) for seed in args.seeds])  # seeds, subjects, (top1, top5)
 
     for subject, (top1, top5) in zip(subjects, results.mean(0)):
         print(f"{subject} top1 {top1:.2f} top5 {top5:.2f}")
