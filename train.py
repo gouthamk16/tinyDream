@@ -162,7 +162,7 @@ def retrieval(similarity, category):
 class Dataset(NamedTuple):
     """Subjects come first in every EEG tensor; the images are the same for all of them."""
     eeg: torch.Tensor  # (subjects, images, channels, samples), mean over repeats
-    noise: torch.Tensor  # same shape, the difference of two repeats
+    noise: torch.Tensor  # the difference of two repeats, for every other image
     image: torch.Tensor
     query_eeg: torch.Tensor  # (subjects, queries, channels, samples)
     query_image: torch.Tensor
@@ -183,7 +183,7 @@ def load_dataset(subjects, use_test):
         assert torch.equal(saved["train_image"], train_image) and torch.equal(saved["test_image"], test_image), subject
         kept = torch.ones_like(held) if use_test else ~held
         eeg.append(saved["train_eeg"][kept].to(DEVICE))
-        noise.append(saved["train_noise"][kept].to(DEVICE))
+        noise.append(saved["train_noise"][kept][::2].to(DEVICE))  # half is plenty and saves GPU memory
         query_eeg.append((saved["test_eeg"] if use_test else saved["train_eeg"][held]).to(DEVICE))
     query_image = test_image if use_test else train_image[held]
     query_category = test_category if use_test else train_category[held]
@@ -236,7 +236,7 @@ def train(args, seed, data, targets):
         # every image at most once per batch, so that all others are true negatives
         chosen = torch.randperm(images, device=DEVICE)[:args.bs]
         subject = torch.randint(subjects, chosen.shape, device=DEVICE)
-        noise_source = torch.randperm(images, device=DEVICE)[:args.bs]
+        noise_source = torch.randint(data.noise.shape[1], chosen.shape, device=DEVICE)
         eeg = data.eeg[subject, chosen].float() + args.noise * data.noise[subject, noise_source].float()
         with torch.autocast(DEVICE, torch.float16):
             eeg_embedding = model.eeg(eeg, subject)
