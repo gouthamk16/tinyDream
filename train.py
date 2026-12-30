@@ -5,6 +5,7 @@ python train.py                        train a model for each prepared subject a
 python train.py --shared               train one model on all of them together
 """
 import argparse
+import copy
 import os
 import time
 from pathlib import Path
@@ -225,19 +226,17 @@ def score(model, data, targets):
     return np.array(results)
 
 
-def train(args, seed, data, targets):
-    torch.manual_seed(seed)
+def fit(model, data, targets, args, steps, lr, wd):
     subjects, images = data.eeg.shape[:2]
-    model = Retriever([target.shape[1] for target in targets], subjects, hidden=args.hidden).to(DEVICE)
     model.remix.requires_grad_(subjects > 1 and not args.no_remix)
     shared = [parameter for name, parameter in model.named_parameters() if name != "remix"]
-    optimizer = torch.optim.AdamW([{"params": shared, "weight_decay": args.wd},
-                                   {"params": [model.remix], "weight_decay": args.remix_wd}], lr=args.lr)
-    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, args.lr, total_steps=args.steps, pct_start=0.05)
+    optimizer = torch.optim.AdamW([{"params": shared, "weight_decay": wd},
+                                   {"params": [model.remix], "weight_decay": args.remix_wd}], lr=lr)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, lr, total_steps=steps, pct_start=0.05)
     scaler = torch.amp.GradScaler(DEVICE)
     answer = torch.arange(min(args.bs, images), device=DEVICE)
 
-    for step in range(1, args.steps + 1):
+    for step in range(1, steps + 1):
         # every image at most once per batch, so that all others are true negatives
         chosen = torch.randperm(images, device=DEVICE)[:args.bs]
         subject = torch.randint(subjects, chosen.shape, device=DEVICE)
@@ -255,9 +254,29 @@ def train(args, seed, data, targets):
         scaler.step(optimizer)
         scaler.update()
         schedule.step()
-        if step % (args.steps // EVALUATIONS_PER_RUN) == 0 and step < args.steps and not args.test:
-            print(f"seed {seed} step {step} loss {loss.item():.3f} val {score(model, data, targets)[:, 1].mean():.2f}", flush=True)
-    return score(model, data, targets)
+        if step % (steps // EVALUATIONS_PER_RUN) == 0 and step < steps and not args.test:
+            print(f"step {step} loss {loss.item():.3f} val {score(model, data, targets)[:, 1].mean():.2f}", flush=True)
+
+
+def train(args, seed, data, targets):
+    """Scores of every subject in data, from one model or from a copy of it fine-tuned on each of them."""
+    torch.manual_seed(seed)
+    subjects = len(data.eeg)
+    model = Retriever([target.shape[1] for target in targets], subjects, hidden=args.hidden).to(DEVICE)
+    fit(model, data, targets, args, args.steps, args.lr, args.wd)
+    results = score(model, data, targets)
+    if not args.finetune:
+        return results
+
+    print(f"before fine-tuning top1 {results[:, 0].mean():.2f} top5 {results[:, 1].mean():.2f}", flush=True)
+    for index in range(subjects):
+        own_data = data._replace(eeg=data.eeg[index:index + 1], noise=data.noise[index:index + 1],
+                                 query_eeg=data.query_eeg[index:index + 1])
+        own_model = copy.deepcopy(model)
+        own_model.remix = torch.nn.Parameter(model.remix[index:index + 1].detach().clone())
+        fit(own_model, own_data, targets, args, args.finetune, args.finetune_lr, args.finetune_wd)
+        results[index] = score(own_model, own_data, targets)[0]
+    return results
 
 
 def parse_arguments():
@@ -272,6 +291,9 @@ def parse_arguments():
     parser.add_argument("--wd", type=float, default=20.0)
     parser.add_argument("--no-remix", action="store_true", help="treat all subjects as one person")
     parser.add_argument("--remix-wd", type=float, default=1.0)
+    parser.add_argument("--finetune", type=int, default=0, metavar="STEPS", help="after --shared, train a copy on each subject")
+    parser.add_argument("--finetune-lr", type=float, default=1e-4)
+    parser.add_argument("--finetune-wd", type=float, default=20.0)
     parser.add_argument("--hidden", type=int, default=512)
     parser.add_argument("--noise", type=float, default=0.3, help="scale of added single-trial noise")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
